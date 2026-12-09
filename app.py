@@ -1250,8 +1250,13 @@ def create_individual_plot(spectra_dict, x_label, y_label, title,
                     labels.append(display_name)
 
             ax.set_xlim(start, end)
-            prune_mode = 'both' if (0 < range_idx < len(axes) - 1) else ('upper' if range_idx == 0 else 'lower')
-            ax.xaxis.set_major_locator(plt.MaxNLocator(nbins='auto', prune=prune_mode))
+            total_span = sum(width_ratios)
+            n_ticks = max(3, int(round(6 * (end - start) / total_span)) + 1)
+            ticks = np.linspace(start, end, n_ticks)
+            if range_idx > 0:
+                ticks = ticks[1:]
+            ax.set_xticks(ticks)
+            ax.xaxis.set_major_formatter(plt.FormatStrFormatter('%g'))
             ax.tick_params(direction='in', length=5, width=1)
             ax.grid(show_grid, alpha=0.3, linestyle='--')
 
