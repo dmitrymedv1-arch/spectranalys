@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from scipy.signal import find_peaks, peak_widths
+from scipy.signal import find_peaks, peak_widths, savgol_filter
 from scipy.integrate import simpson
 from io import StringIO, BytesIO
 import re
@@ -1087,6 +1087,106 @@ def plot_fit_results_streamlit(xs, ys, result, title, components_df, residuals=T
     plt.tight_layout()
     return fig
 
+# ============================ DERIVATIVE SPECTROSCOPY ============================
+
+def compute_derivatives(x, y, window_length=11, polyorder=3):
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if len(x) < 5:
+        return np.zeros_like(y), np.zeros_like(y)
+
+    wl = int(window_length)
+    po = int(polyorder)
+    if wl % 2 == 0:
+        wl += 1
+    if wl <= po:
+        wl = po + 1 if (po + 1) % 2 == 1 else po + 2
+    if wl >= len(y):
+        wl = len(y) - 1 if len(y) % 2 == 0 else len(y)
+        if wl % 2 == 0:
+            wl -= 1
+    po = min(po, wl - 1)
+    if wl < 3 or po < 2:
+        return np.zeros_like(y), np.zeros_like(y)
+
+    dx = float(np.median(np.diff(x)))
+    if dx == 0 or not np.isfinite(dx):
+        dx = 1.0
+
+    d1 = savgol_filter(y, window_length=wl, polyorder=po, deriv=1, delta=dx)
+    d2 = savgol_filter(y, window_length=wl, polyorder=po, deriv=2, delta=dx)
+    return d1, d2
+
+
+def create_derivative_plot(x, y, d1, d2, name, color, x_label, y_label,
+                           show_d1=True, show_d2=True, invert_d2=True,
+                           mark_hidden_peaks=True, peak_prominence_pct=5.0,
+                           fig_width=10, fig_height=8, line_width=1.5, show_grid=True):
+    n_panels = 1 + int(show_d1) + int(show_d2)
+    height_ratios = [1.4] + [1.0] * (n_panels - 1)
+    fig, axes = plt.subplots(
+        n_panels, 1, sharex=True,
+        figsize=(fig_width, fig_height),
+        gridspec_kw={'height_ratios': height_ratios, 'hspace': 0.12}
+    )
+    if n_panels == 1:
+        axes = [axes]
+
+    # Поиск скрытых пиков по минимумам 2-й производной (максимумам -d2)
+    detected_positions = []
+    if mark_hidden_peaks and show_d2 and len(d2) > 5:
+        neg_d2 = -d2
+        max_neg = float(np.max(neg_d2))
+        if max_neg > 0:
+            prom = max_neg * (peak_prominence_pct / 100.0)
+            p_idx, _ = find_peaks(neg_d2, prominence=prom, distance=5)
+            detected_positions = x[p_idx]
+
+    # Панель 1: Исходный спектр
+    ax_idx = 0
+    axes[ax_idx].plot(x, y, color=color, linewidth=line_width, label=name)
+    axes[ax_idx].set_ylabel(y_label, fontsize=10, fontweight='bold')
+    axes[ax_idx].set_title(f"Derivative Analysis: {name}", fontsize=12, fontweight='bold')
+    axes[ax_idx].legend(loc='best', fontsize=9, frameon=True, edgecolor='black')
+    axes[ax_idx].tick_params(direction='in', length=5, width=1)
+    axes[ax_idx].grid(show_grid, alpha=0.3, linestyle='--')
+
+    # Панель 2: 1-я производная
+    if show_d1:
+        ax_idx += 1
+        axes[ax_idx].plot(x, d1, color='#2980b9', linewidth=line_width * 0.9, label='1st Derivative (dI/dx)')
+        axes[ax_idx].axhline(0, color='black', linestyle='--', linewidth=0.8, alpha=0.6)
+        axes[ax_idx].set_ylabel("dI/dx", fontsize=10, fontweight='bold')
+        axes[ax_idx].legend(loc='upper right', fontsize=8, frameon=True, edgecolor='black')
+        axes[ax_idx].tick_params(direction='in', length=5, width=1)
+        axes[ax_idx].grid(show_grid, alpha=0.3, linestyle='--')
+
+    # Панель 3: 2-я производная
+    if show_d2:
+        ax_idx += 1
+        y_d2 = -d2 if invert_d2 else d2
+        lbl_d2 = '-d²I/dx² (inverted)' if invert_d2 else 'd²I/dx²'
+        axes[ax_idx].plot(x, y_d2, color='#c0392b', linewidth=line_width * 0.9, label=lbl_d2)
+        axes[ax_idx].axhline(0, color='black', linestyle='--', linewidth=0.8, alpha=0.6)
+        axes[ax_idx].set_ylabel(lbl_d2, fontsize=10, fontweight='bold')
+        axes[ax_idx].legend(loc='upper right', fontsize=8, frameon=True, edgecolor='black')
+        axes[ax_idx].tick_params(direction='in', length=5, width=1)
+        axes[ax_idx].grid(show_grid, alpha=0.3, linestyle='--')
+
+    # Вертикальные маркеры скрытых пиков через все панели
+    if len(detected_positions) > 0:
+        y_top_max = axes[0].get_ylim()[1]
+        for pos in detected_positions:
+            for a in axes:
+                a.axvline(pos, color='#27ae60', linestyle=':', linewidth=1.0, alpha=0.7)
+            axes[0].text(pos, y_top_max * 0.95, f"{pos:.1f}",
+                         fontsize=8, color='#27ae60', fontweight='bold',
+                         ha='center', va='top', rotation=90)
+
+    axes[-1].set_xlabel(x_label, fontsize=10, fontweight='bold')
+    plt.tight_layout()
+    return fig, detected_positions
+                               
 # ============================ PLOTS ============================
 
 def create_individual_plot(spectra_dict, x_label, y_label, title,
@@ -1094,84 +1194,189 @@ def create_individual_plot(spectra_dict, x_label, y_label, title,
                            x_ranges, subtract_min_intensity, fill_alpha,
                            show_grid, line_width, fig_width, fig_height,
                            legend_fontsize=8, legend_position="right", legend_offset=1.02,
-                           show_baseline=False):
-    fig, ax = plt.subplots(figsize=(fig_width, fig_height))
+                           show_baseline=False, inset_config=None):
+    spectra_items = list(spectra_dict.items())
     handles = []
     labels = []
-    spectra_items = list(spectra_dict.items())
 
-    if x_ranges is None or len(x_ranges) == 0:
-        for idx, (name, spec) in enumerate(spectra_items):
-            data = spec['data']
-            x = data['x'].values
-            y = data['y'].values
-            color = spec['color']
-            display_name = name.replace('.txt', '')
-            if subtract_min_intensity and normalized:
-                if len(y) > 0:
-                    y = y - y.min()
-                else:
-                    y = y
-            if use_offset:
-                offset = idx * offset_step
-            else:
-                offset = 0
-            y_plot = y + offset
-            if fill_area and normalized:
-                if len(x) > 0 and len(y_plot) > 0:
-                    mask = np.isfinite(x) & np.isfinite(y_plot) & np.isfinite(offset)
-                    x_clean = x[mask]
-                    y_clean = y_plot[mask]
-                    if len(x_clean) > 1:
-                        ax.fill_between(x_clean, offset, y_clean, alpha=fill_alpha, color=color)
-                line_handle = ax.plot(x, y_plot, color=color, linewidth=line_width, label=display_name)
-            else:
-                line_handle = ax.plot(x, y_plot, color=color, linewidth=line_width, label=display_name)
-            if show_baseline and 'baseline_removed' in spec:
-                br = spec['baseline_removed']
-                if br is not None and len(br) == len(x):
-                    ax.plot(x, br + offset, color=color, linewidth=0.8, linestyle=':', alpha=0.6)
-            handles.append(line_handle[0])
-            labels.append(display_name)
-        ax.set_xlabel(x_label, fontsize=10, fontweight='bold')
-        ax.set_ylabel(y_label, fontsize=10, fontweight='bold')
-    else:
-        for range_idx, (start, end) in enumerate(x_ranges):
+    # --- РЕЖИМ 1: НАСТОЯЩИЙ BROKEN AXIS (если задано 2 и более диапазонов X) ---
+    if x_ranges is not None and len(x_ranges) > 1:
+        sorted_ranges = sorted(x_ranges, key=lambda r: r[0])
+        width_ratios = [max(end - start, 1e-6) for start, end in sorted_ranges]
+
+        fig, axes = plt.subplots(
+            1, len(sorted_ranges),
+            sharey=True,
+            figsize=(fig_width, fig_height),
+            gridspec_kw={'width_ratios': width_ratios, 'wspace': 0.08}
+        )
+
+        for range_idx, (ax, (start, end)) in enumerate(zip(axes, sorted_ranges)):
             for idx, (name, spec) in enumerate(spectra_items):
                 data = spec['data']
                 x_full = data['x'].values
                 y_full = data['y'].values
                 color = spec['color']
                 display_name = name.replace('.txt', '')
+
                 mask = (x_full >= start) & (x_full <= end)
                 if not np.any(mask):
                     continue
+
                 x = x_full[mask]
                 y = y_full[mask]
-                if subtract_min_intensity and normalized:
+
+                if subtract_min_intensity and normalized and len(y) > 0:
                     y = y - y.min()
-                if use_offset:
-                    offset = idx * offset_step
-                else:
-                    offset = 0
+
+                offset = idx * offset_step if use_offset else 0
                 y_plot = y + offset
+
                 if fill_area and normalized:
                     ax.fill_between(x, offset, y_plot, alpha=fill_alpha, color=color)
-                    line_handle = ax.plot(x, y_plot, color=color, linewidth=line_width, label=display_name if range_idx == 0 else "")
-                else:
-                    line_handle = ax.plot(x, y_plot, color=color, linewidth=line_width, label=display_name if range_idx == 0 else "")
+
+                line_handle = ax.plot(
+                    x, y_plot, color=color, linewidth=line_width,
+                    label=display_name if range_idx == 0 else ""
+                )
+
                 if show_baseline and 'baseline_removed' in spec:
                     br = spec['baseline_removed']
                     if br is not None and len(br) == len(x_full):
-                        br_crop = br[mask]
-                        ax.plot(x, br_crop + offset, color=color, linewidth=0.8, linestyle=':', alpha=0.6)
+                        ax.plot(x, br[mask] + offset, color=color, linewidth=0.8, linestyle=':', alpha=0.6)
+
                 if range_idx == 0:
                     handles.append(line_handle[0])
                     labels.append(display_name)
-            ax.axvline(start, color='gray', linestyle='--', alpha=0.3, linewidth=0.8)
-            ax.axvline(end, color='gray', linestyle='--', alpha=0.3, linewidth=0.8)
-        ax.set_xlabel(x_label, fontsize=10, fontweight='bold')
-        ax.set_ylabel(y_label, fontsize=10, fontweight='bold')
+
+            ax.set_xlim(start, end)
+            ax.tick_params(direction='in', length=5, width=1)
+            ax.grid(show_grid, alpha=0.3, linestyle='--')
+
+            # Скрываем внутренние границы и рисуем штрихи разрыва (//)
+            d = 0.015  # размер диагонального штриха
+            kwargs = dict(color='#2c3e50', clip_on=False, linewidth=1.2)
+            if range_idx > 0:
+                ax.spines['left'].set_visible(False)
+                ax.tick_params(left=False, labelleft=False)
+                ax.plot((-d, +d), (-d, +d), transform=ax.transAxes, **kwargs)
+                ax.plot((-d, +d), (1 - d, 1 + d), transform=ax.transAxes, **kwargs)
+            if range_idx < len(axes) - 1:
+                ax.spines['right'].set_visible(False)
+                ax.tick_params(right=False)
+                ax.plot((1 - d, 1 + d), (-d, +d), transform=ax.transAxes, **kwargs)
+                ax.plot((1 - d, 1 + d), (1 - d, 1 + d), transform=ax.transAxes, **kwargs)
+
+        axes[0].set_ylabel(y_label, fontsize=10, fontweight='bold')
+        fig.supxlabel(x_label, fontsize=10, fontweight='bold', y=0.01)
+
+        # Легенда на правом крайнем подграфике
+        ax_leg = axes[-1]
+        if handles:
+            if legend_position == "right":
+                bbox_anchor = (legend_offset, 0.5)
+                loc = 'center left'
+            elif legend_position == "best":
+                bbox_anchor = None
+                loc = 'best'
+            else:
+                bbox_anchor = None
+                loc = legend_position
+
+            if use_offset and legend_position == "right":
+                rev_h, rev_l = list(reversed(handles)), list(reversed(labels))
+                legend = ax_leg.legend(rev_h, rev_l, loc=loc, bbox_to_anchor=bbox_anchor,
+                                       fontsize=legend_fontsize, frameon=True, edgecolor='black',
+                                       prop={'weight': 'bold'})
+                for text, handle in zip(legend.get_texts(), rev_h):
+                    text.set_color(handle.get_color())
+            else:
+                legend = ax_leg.legend(handles, labels, loc=loc, bbox_to_anchor=bbox_anchor,
+                                       fontsize=legend_fontsize, frameon=True, edgecolor='black',
+                                       prop={'weight': 'bold'})
+                if legend_position == "right":
+                    for text, handle in zip(legend.get_texts(), handles):
+                        text.set_color(handle.get_color())
+
+        plt.tight_layout()
+        return fig
+
+    # --- РЕЖИМ 2: ОБЫЧНАЯ ОСЬ (полный диапазон или 1 диапазон) + INSET / ZOOM-IN ---
+    fig, ax = plt.subplots(figsize=(fig_width, fig_height))
+    single_range = x_ranges[0] if (x_ranges is not None and len(x_ranges) == 1) else None
+    plotted_series = []  # сохраняем данные для возможной врезки Inset
+
+    for idx, (name, spec) in enumerate(spectra_items):
+        data = spec['data']
+        x = data['x'].values
+        y = data['y'].values
+        color = spec['color']
+        display_name = name.replace('.txt', '')
+
+        if single_range is not None:
+            mask_r = (x >= single_range[0]) & (x <= single_range[1])
+            if not np.any(mask_r):
+                continue
+            x = x[mask_r]
+            y = y[mask_r]
+
+        if subtract_min_intensity and normalized and len(y) > 0:
+            y = y - y.min()
+
+        offset = idx * offset_step if use_offset else 0
+        y_plot = y + offset
+        plotted_series.append((x, y_plot, color, offset))
+
+        if fill_area and normalized:
+            mask = np.isfinite(x) & np.isfinite(y_plot) & np.isfinite(offset)
+            if np.sum(mask) > 1:
+                ax.fill_between(x[mask], offset, y_plot[mask], alpha=fill_alpha, color=color)
+
+        line_handle = ax.plot(x, y_plot, color=color, linewidth=line_width, label=display_name)
+
+        if show_baseline and 'baseline_removed' in spec:
+            br = spec['baseline_removed']
+            if br is not None and len(br) == len(data['x'].values):
+                br_plot = br[mask_r] if single_range is not None else br
+                ax.plot(x, br_plot + offset, color=color, linewidth=0.8, linestyle=':', alpha=0.6)
+
+        handles.append(line_handle[0])
+        labels.append(display_name)
+
+    ax.set_xlabel(x_label, fontsize=10, fontweight='bold')
+    ax.set_ylabel(y_label, fontsize=10, fontweight='bold')
+
+    # --- ВРЕЗКА С УВЕЛИЧЕНИЕМ (INSET / ZOOM-IN) ---
+    if inset_config and inset_config.get('enabled', False):
+        ix_min = inset_config.get('x_min')
+        ix_max = inset_config.get('x_max')
+        bounds = inset_config.get('bounds', [0.55, 0.55, 0.40, 0.40])
+        show_connectors = inset_config.get('show_connectors', True)
+
+        if ix_min is not None and ix_max is not None and ix_min < ix_max:
+            axins = ax.inset_axes(bounds)
+            y_ins_all = []
+            for x_s, y_s, col_s, off_s in plotted_series:
+                m_ins = (x_s >= ix_min) & (x_s <= ix_max)
+                if np.any(m_ins):
+                    axins.plot(x_s[m_ins], y_s[m_ins], color=col_s, linewidth=max(0.8, line_width * 0.85))
+                    if fill_area and normalized:
+                        axins.fill_between(x_s[m_ins], off_s, y_s[m_ins], alpha=fill_alpha, color=col_s)
+                    y_ins_all.extend(y_s[m_ins][np.isfinite(y_s[m_ins])])
+
+            if y_ins_all:
+                axins.set_xlim(ix_min, ix_max)
+                ymin_i, ymax_i = float(np.min(y_ins_all)), float(np.max(y_ins_all))
+                pad = (ymax_i - ymin_i) * 0.08 if ymax_i > ymin_i else 0.1
+                axins.set_ylim(ymin_i - pad, ymax_i + pad)
+                axins.tick_params(direction='in', labelsize=7, length=3, width=0.8)
+                axins.grid(show_grid, alpha=0.25, linestyle='--')
+                axins.set_facecolor('white')
+                for spine in axins.spines.values():
+                    spine.set_edgecolor('#2c3e50')
+                    spine.set_linewidth(0.9)
+                if show_connectors:
+                    ax.indicate_inset_zoom(axins, edgecolor="#555555", linestyle="--", linewidth=0.8)
 
     if handles:
         if legend_position == "right":
@@ -1187,15 +1392,15 @@ def create_individual_plot(spectra_dict, x_label, y_label, title,
             reversed_handles = list(reversed(handles))
             reversed_labels = list(reversed(labels))
             legend = ax.legend(reversed_handles, reversed_labels,
-                              loc=loc, bbox_to_anchor=bbox_anchor,
-                              fontsize=legend_fontsize, frameon=True, edgecolor='black',
-                              prop={'weight': 'bold'})
+                               loc=loc, bbox_to_anchor=bbox_anchor,
+                               fontsize=legend_fontsize, frameon=True, edgecolor='black',
+                               prop={'weight': 'bold'})
             for text, handle in zip(legend.get_texts(), reversed_handles):
                 text.set_color(handle.get_color())
         else:
             legend = ax.legend(handles, labels, loc=loc, bbox_to_anchor=bbox_anchor,
-                              fontsize=legend_fontsize, frameon=True, edgecolor='black',
-                              prop={'weight': 'bold'})
+                               fontsize=legend_fontsize, frameon=True, edgecolor='black',
+                               prop={'weight': 'bold'})
             if legend_position == "right":
                 for text, handle in zip(legend.get_texts(), handles):
                     text.set_color(handle.get_color())
@@ -1205,10 +1410,7 @@ def create_individual_plot(spectra_dict, x_label, y_label, title,
                 legend._ncol = 2
 
     ax.tick_params(direction='in', length=5, width=1)
-    if show_grid:
-        ax.grid(True, alpha=0.3, linestyle='--')
-    else:
-        ax.grid(False)
+    ax.grid(show_grid, alpha=0.3, linestyle='--')
 
     if legend_position == "right" and len(handles) > 0:
         estimated_legend_width = min(0.35, 0.15 + (len(handles) * legend_fontsize / 300))
@@ -2398,7 +2600,8 @@ def render_combined_tab(cached, filtered_spectra, x_ranges):
             legend_fontsize=cached['legend_fontsize'],
             legend_position=cached['legend_position'],
             legend_offset=cached['legend_offset'],
-            show_baseline=(show_baseline and idx in (0, 2))
+            show_baseline=(show_baseline and idx in (0, 2)),
+            inset_config=cached.get('inset_config')
         )
         st.pyplot(fig)
         buf = BytesIO()
@@ -4031,6 +4234,119 @@ def render_voigt_fit_tab(cached, filtered_spectra, ordered_spectra):
 
     st.markdown('</div>', unsafe_allow_html=True)
 
+@st.fragment
+def render_derivative_tab(cached, filtered_spectra, ordered_spectra):
+    st.markdown('<div class="scientific-card">', unsafe_allow_html=True)
+    st.subheader("📉 Derivative Spectroscopy (1st & 2nd Derivatives)")
+    st.markdown("*Reveal hidden shoulders and overlapping peaks using Savitzky–Golay derivatives*")
+
+    if not ordered_spectra or not filtered_spectra:
+        st.warning("⚠️ No spectra loaded. Please upload spectra in the sidebar.")
+        st.markdown('</div>', unsafe_allow_html=True)
+        return
+
+    col1, col2 = st.columns(2)
+    with col1:
+        spec_name = st.selectbox(
+            "Select spectrum",
+            options=ordered_spectra,
+            format_func=lambda x: x.replace('.txt', ''),
+            key="deriv_spec_select"
+        )
+    with col2:
+        data_mode = st.radio(
+            "Intensity mode",
+            options=["Raw (after preprocessing)", "Normalized"],
+            horizontal=True,
+            key="deriv_data_mode"
+        )
+
+    spec = filtered_spectra[spec_name]
+    x = spec['data']['x'].values
+    y = spec['data']['y'].values
+    if data_mode == "Normalized":
+        y = normalize_spectrum(x, y, cached['norm_method'], cached['norm_range'], cached['x_ranges'])
+        y_lbl = f"Normalized {cached['y_label']}"
+    else:
+        y_lbl = cached['y_label']
+
+    # Применяем диапазон X, если задан один диапазон
+    x_ranges = cached.get('x_ranges')
+    if x_ranges and len(x_ranges) > 0:
+        x_min_r = min(s for s, _ in x_ranges)
+        x_max_r = max(e for _, e in x_ranges)
+        mask_r = (x >= x_min_r) & (x <= x_max_r)
+        if np.any(mask_r):
+            x, y = x[mask_r], y[mask_r]
+
+    st.markdown("#### ⚙️ Savitzky–Golay Derivative Settings")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        wl = st.slider("Window length (odd)", min_value=5, max_value=51, value=15, step=2, key="deriv_wl")
+    with c2:
+        po = st.slider("Polynomial order", min_value=2, max_value=6, value=3, step=1, key="deriv_po")
+    with c3:
+        prom_pct = st.slider("Hidden peak sensitivity (%)", min_value=1.0, max_value=50.0, value=10.0, step=1.0,
+                             help="Minimum prominence of -d²I/dx² peaks as % of max", key="deriv_prom")
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        show_d1 = st.checkbox("Show 1st derivative", value=True, key="deriv_show_d1")
+    with c2:
+        show_d2 = st.checkbox("Show 2nd derivative", value=True, key="deriv_show_d2")
+    with c3:
+        invert_d2 = st.checkbox("Invert 2nd deriv (-d²I/dx²)", value=True,
+                                help="Peaks point UP, matching the original spectrum", key="deriv_invert_d2")
+    with c4:
+        mark_peaks = st.checkbox("Mark hidden peaks", value=True, key="deriv_mark_peaks")
+
+    if not show_d1 and not show_d2:
+        st.info("Enable at least 1st or 2nd derivative to display the analysis.")
+        st.markdown('</div>', unsafe_allow_html=True)
+        return
+
+    d1, d2 = compute_derivatives(x, y, window_length=wl, polyorder=po)
+
+    fig_deriv, detected_pos = create_derivative_plot(
+        x, y, d1, d2, spec_name.replace('.txt', ''), spec['color'],
+        cached['x_label'], y_lbl,
+        show_d1=show_d1, show_d2=show_d2, invert_d2=invert_d2,
+        mark_hidden_peaks=mark_peaks, peak_prominence_pct=prom_pct,
+        fig_width=max(cached['fig_width'], 8),
+        fig_height=max(cached['fig_height'] * 1.8, 6),
+        line_width=cached['line_width'],
+        show_grid=cached['show_grid']
+    )
+    st.pyplot(fig_deriv)
+
+    if len(detected_pos) > 0:
+        st.success(f"🎯 Detected {len(detected_pos)} candidate peak center(s) from 2nd derivative: "
+                   + ", ".join([f"{p:.1f}" for p in detected_pos]))
+
+    col_dl1, col_dl2 = st.columns(2)
+    with col_dl1:
+        buf = BytesIO()
+        fig_deriv.savefig(buf, format='png', dpi=600, bbox_inches='tight')
+        buf.seek(0)
+        st.download_button(
+            label="📥 Download Derivative Plot (PNG, 600 dpi)",
+            data=buf.getvalue(),
+            file_name=f"derivatives_{spec_name.replace('.txt', '')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png",
+            mime="image/png",
+            use_container_width=True
+        )
+    with col_dl2:
+        df_deriv = pd.DataFrame({'x': x, 'y': y, 'd1_dy_dx': d1, 'd2_d2y_dx2': d2})
+        st.download_button(
+            label="📥 Export Derivatives Data (CSV)",
+            data=df_deriv.to_csv(index=False),
+            file_name=f"derivatives_{spec_name.replace('.txt', '')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+
+    plt.close(fig_deriv)
+    st.markdown('</div>', unsafe_allow_html=True)
 
 # ============================ MAIN ============================
 
@@ -4408,6 +4724,42 @@ def main():
 
                     subtract_min_intensity = st.checkbox("Subtract minimum intensity (start from zero)", value=False)
 
+                    with st.expander("🔍 Inset / Zoom-in Settings", expanded=False):
+                        inset_enabled = st.checkbox("Enable Zoom-in Inset on plots", value=False, key="inset_enabled_cb")
+                        inset_config = {'enabled': False}
+                        if inset_enabled:
+                            if x_ranges is not None and len(x_ranges) > 1:
+                                st.info("ℹ️ Inset is disabled when Broken Axis (2+ X ranges) is active.")
+                            else:
+                                all_x_vals = np.concatenate([spectra_data[n]['data']['x'].values for n in ordered_spectra])
+                                g_xmin, g_xmax = float(np.min(all_x_vals)), float(np.max(all_x_vals))
+                                c_in1, c_in2 = st.columns(2)
+                                with c_in1:
+                                    inset_x_min = st.number_input("Zoom X min", value=g_xmin + (g_xmax - g_xmin) * 0.2, key="inset_xmin")
+                                with c_in2:
+                                    inset_x_max = st.number_input("Zoom X max", value=g_xmin + (g_xmax - g_xmin) * 0.4, key="inset_xmax")
+                                inset_pos = st.selectbox(
+                                    "Inset position",
+                                    ["Upper right", "Upper left", "Lower right", "Lower left"],
+                                    index=0, key="inset_pos_sel"
+                                )
+                                inset_w = st.slider("Inset width", 0.20, 0.55, 0.38, 0.02, key="inset_w")
+                                inset_h = st.slider("Inset height", 0.20, 0.55, 0.38, 0.02, key="inset_h")
+                                show_conn = st.checkbox("Show connector lines", value=True, key="inset_conn")
+                                pos_map = {
+                                    "Upper right": [0.96 - inset_w, 0.95 - inset_h, inset_w, inset_h],
+                                    "Upper left": [0.06, 0.95 - inset_h, inset_w, inset_h],
+                                    "Lower right": [0.96 - inset_w, 0.08, inset_w, inset_h],
+                                    "Lower left": [0.06, 0.08, inset_w, inset_h],
+                                }
+                                inset_config = {
+                                    'enabled': True,
+                                    'x_min': inset_x_min,
+                                    'x_max': inset_x_max,
+                                    'bounds': pos_map[inset_pos],
+                                    'show_connectors': show_conn
+                                }
+
                     st.markdown("#### 🎨 Plot Settings")
                     col1, col2 = st.columns(2)
                     with col1:
@@ -4599,6 +4951,7 @@ def main():
                         'gradient_applied': st.session_state.gradient_applied,
                         'gradient_colors_cache': st.session_state.gradient_colors_cache,
                         'preprocessing_params': st.session_state.preprocessing_params,
+                        'inset_config': inset_config,
                     }
 
         st.markdown('</div>', unsafe_allow_html=True)
@@ -4672,6 +5025,7 @@ def main():
 
         tab_names = [
             "Combined Spectra Visualization",
+            "Derivative Spectroscopy",
             "Advanced Peak Analysis",
             "Voigt Fitting",
             "Parameter Correlation",
@@ -4700,6 +5054,8 @@ def main():
 
         if selected_tab == "Combined Spectra Visualization":
             render_combined_tab(cached, filtered_spectra, x_ranges)
+        elif selected_tab == "Derivative Spectroscopy":
+            render_derivative_tab(cached, filtered_spectra, ordered_spectra)
         elif selected_tab == "Advanced Peak Analysis":
             render_peak_tab(cached, filtered_spectra)
         elif selected_tab == "Voigt Fitting":
