@@ -1121,70 +1121,162 @@ def compute_derivatives(x, y, window_length=11, polyorder=3):
 def create_derivative_plot(x, y, d1, d2, name, color, x_label, y_label,
                            show_d1=True, show_d2=True, invert_d2=True,
                            mark_hidden_peaks=True, peak_prominence_pct=5.0,
+                           cmap_name='coolwarm', marker_count=120,
                            fig_width=10, fig_height=8, line_width=1.5, show_grid=True):
-    n_panels = 1 + int(show_d1) + int(show_d2)
-    height_ratios = [1.4] + [1.0] * (n_panels - 1)
-    fig, axes = plt.subplots(
-        n_panels, 1, sharex=True,
-        figsize=(fig_width, fig_height),
-        gridspec_kw={'height_ratios': height_ratios, 'hspace': 0.12}
-    )
-    if n_panels == 1:
-        axes = [axes]
+    from matplotlib.gridspec import GridSpec
 
-    # Поиск скрытых пиков по минимумам 2-й производной (максимумам -d2)
+    n_panels = 1 + int(show_d1) + int(show_d2)
+    height_ratios = [1.35] + [1.0] * (n_panels - 1)
+
+    fig = plt.figure(figsize=(fig_width, fig_height), facecolor='white')
+    gs = GridSpec(
+        n_panels, 2, figure=fig,
+        width_ratios=[1.0, 0.028],
+        height_ratios=height_ratios,
+        hspace=0.14, wspace=0.03
+    )
+
+    axes = []
+    caxes = []
+    for i in range(n_panels):
+        ax = fig.add_subplot(gs[i, 0], sharex=axes[0] if i > 0 else None)
+        cax = fig.add_subplot(gs[i, 1])
+        axes.append(ax)
+        caxes.append(cax)
+
+    # Скрываем пустую колонку colorbar для верхнего графика спектра
+    caxes[0].axis('off')
+
+    # Поиск скрытых пиков по максимумам -d2
     detected_positions = []
+    detected_indices = []
     if mark_hidden_peaks and show_d2 and len(d2) > 5:
         neg_d2 = -d2
         max_neg = float(np.max(neg_d2))
         if max_neg > 0:
             prom = max_neg * (peak_prominence_pct / 100.0)
             p_idx, _ = find_peaks(neg_d2, prominence=prom, distance=5)
+            detected_indices = p_idx
             detected_positions = x[p_idx]
 
-    # Панель 1: Исходный спектр
-    ax_idx = 0
-    axes[ax_idx].plot(x, y, color=color, linewidth=line_width, label=name)
-    axes[ax_idx].set_ylabel(y_label, fontsize=10, fontweight='bold')
-    axes[ax_idx].set_title(f"Derivative Analysis: {name}", fontsize=12, fontweight='bold')
-    axes[ax_idx].legend(loc='best', fontsize=9, frameon=True, edgecolor='black')
-    axes[ax_idx].tick_params(direction='in', length=5, width=1)
-    axes[ax_idx].grid(show_grid, alpha=0.3, linestyle='--')
+    # Вспомогательная функция отрисовки производной в стиле тепловой шкалы
+    def _plot_thermal_panel(ax, cax, x_arr, y_arr, ylabel_text, cbar_label, badge_text):
+        max_abs = float(np.max(np.abs(y_arr))) if len(y_arr) > 0 else 1.0
+        if max_abs == 0 or not np.isfinite(max_abs):
+            max_abs = 1.0
+        norm = plt.Normalize(vmin=-max_abs, vmax=max_abs)
+        cmap = plt.get_cmap(cmap_name)
 
-    # Панель 2: 1-я производная
+        # Тонкая базовая линия + нулевая ось
+        ax.axhline(0, color='#2c3e50', linestyle='--', linewidth=1.0, alpha=0.85, zorder=2)
+        ax.plot(x_arr, y_arr, color='#7f8c8d', linewidth=0.9, alpha=0.75, zorder=3)
+
+        # Прореживание маркеров, чтобы кружки оставались четкими и не сливались
+        step = max(1, len(x_arr) // int(marker_count))
+        x_m = x_arr[::step]
+        y_m = y_arr[::step]
+        sc = ax.scatter(
+            x_m, y_m, c=y_m, cmap=cmap, norm=norm,
+            s=34, edgecolors='#2c3e50', linewidths=0.45, zorder=4
+        )
+
+        # Аккуратная плашка со статистикой в верхнем левом углу
+        ax.text(
+            0.015, 0.90, badge_text, transform=ax.transAxes,
+            fontsize=8.5, fontweight='bold', color='#1a252f',
+            va='top', ha='left',
+            bbox=dict(boxstyle='round,pad=0.3', facecolor='white',
+                      edgecolor='#7f8c8d', linewidth=0.9, alpha=0.92),
+            zorder=6
+        )
+
+        ax.set_ylabel(ylabel_text, fontsize=10, fontweight='bold')
+        ax.set_ylim(-max_abs * 1.18, max_abs * 1.18)
+        ax.tick_params(direction='in', length=5, width=1.0)
+        ax.grid(show_grid, alpha=0.25, linestyle='--')
+        for sp in ax.spines.values():
+            sp.set_edgecolor('#1a252f')
+            sp.set_linewidth(1.2)
+
+        # Colorbar справа
+        cbar = fig.colorbar(sc, cax=cax)
+        cbar.set_label(cbar_label, fontsize=9, fontweight='bold')
+        cbar.ax.tick_params(labelsize=8, direction='in', length=3)
+        cbar.outline.set_edgecolor('#1a252f')
+        cbar.outline.set_linewidth(1.0)
+
+    # --- ПАНЕЛЬ 1: Исходный спектр ---
+    ax0 = axes[0]
+    ax0.plot(x, y, color=color, linewidth=line_width, label=name, zorder=3)
+    y_min_val = float(np.min(y)) if len(y) > 0 else 0.0
+    y_max_val = float(np.max(y)) if len(y) > 0 else 1.0
+    ax0.fill_between(x, y_min_val, y, color=color, alpha=0.12, zorder=2)
+    ax0.set_ylabel(y_label, fontsize=10, fontweight='bold')
+    ax0.set_title(f"Derivative Analysis: {name}", fontsize=12, fontweight='bold', pad=8)
+    ax0.legend(loc='upper right', fontsize=9, frameon=True, edgecolor='#1a252f', fancybox=False)
+    ax0.set_ylim(y_min_val - (y_max_val - y_min_val) * 0.05,
+                 y_max_val + (y_max_val - y_min_val) * 0.24)
+    ax0.tick_params(direction='in', length=5, width=1.0)
+    ax0.grid(show_grid, alpha=0.25, linestyle='--')
+    for sp in ax0.spines.values():
+        sp.set_edgecolor('#1a252f')
+        sp.set_linewidth(1.2)
+
+    # --- ПАНЕЛЬ 2: 1-я производная ---
+    panel_idx = 0
     if show_d1:
-        ax_idx += 1
-        axes[ax_idx].plot(x, d1, color='#2980b9', linewidth=line_width * 0.9, label='1st Derivative (dI/dx)')
-        axes[ax_idx].axhline(0, color='black', linestyle='--', linewidth=0.8, alpha=0.6)
-        axes[ax_idx].set_ylabel("dI/dx", fontsize=10, fontweight='bold')
-        axes[ax_idx].legend(loc='upper right', fontsize=8, frameon=True, edgecolor='black')
-        axes[ax_idx].tick_params(direction='in', length=5, width=1)
-        axes[ax_idx].grid(show_grid, alpha=0.3, linestyle='--')
+        panel_idx += 1
+        d1_max = float(np.max(np.abs(d1))) if len(d1) > 0 else 0.0
+        _plot_thermal_panel(
+            axes[panel_idx], caxes[panel_idx], x, d1,
+            ylabel_text="dI/dx",
+            cbar_label="dI/dx",
+            badge_text=f"1st Derivative  |  Max |dI/dx| = {d1_max:.2e}"
+        )
 
-    # Панель 3: 2-я производная
+    # --- ПАНЕЛЬ 3: 2-я производная ---
     if show_d2:
-        ax_idx += 1
+        panel_idx += 1
         y_d2 = -d2 if invert_d2 else d2
-        lbl_d2 = '-d²I/dx² (inverted)' if invert_d2 else 'd²I/dx²'
-        axes[ax_idx].plot(x, y_d2, color='#c0392b', linewidth=line_width * 0.9, label=lbl_d2)
-        axes[ax_idx].axhline(0, color='black', linestyle='--', linewidth=0.8, alpha=0.6)
-        axes[ax_idx].set_ylabel(lbl_d2, fontsize=10, fontweight='bold')
-        axes[ax_idx].legend(loc='upper right', fontsize=8, frameon=True, edgecolor='black')
-        axes[ax_idx].tick_params(direction='in', length=5, width=1)
-        axes[ax_idx].grid(show_grid, alpha=0.3, linestyle='--')
+        lbl_d2 = "-d²I/dx²" if invert_d2 else "d²I/dx²"
+        d2_max = float(np.max(np.abs(y_d2))) if len(y_d2) > 0 else 0.0
+        _plot_thermal_panel(
+            axes[panel_idx], caxes[panel_idx], x, y_d2,
+            ylabel_text=lbl_d2,
+            cbar_label=lbl_d2,
+            badge_text=f"2nd Derivative ({lbl_d2})  |  Max = {d2_max:.2e}"
+        )
 
-    # Вертикальные маркеры скрытых пиков через все панели
+    # Вертикальные маркеры скрытых пиков + подписи с защитой от наложения
     if len(detected_positions) > 0:
-        y_top_max = axes[0].get_ylim()[1]
-        for pos in detected_positions:
+        x_span = float(np.max(x) - np.min(x)) if len(x) > 1 else 1.0
+        last_label_x = -np.inf
+        stagger = False
+        for pos, p_i in zip(detected_positions, detected_indices):
             for a in axes:
-                a.axvline(pos, color='#27ae60', linestyle=':', linewidth=1.0, alpha=0.7)
-            axes[0].text(pos, y_top_max * 0.95, f"{pos:.1f}",
-                         fontsize=8, color='#27ae60', fontweight='bold',
-                         ha='center', va='top', rotation=90)
+                a.axvline(pos, color='#2c3e50', linestyle=':', linewidth=0.9, alpha=0.45, zorder=1)
+            ax0.scatter([pos], [y[p_i]], color='#c0392b', s=22, zorder=5, edgecolors='white', linewidths=0.5)
 
+            # Чередуем высоту подписи, если пики расположены слишком близко
+            if (pos - last_label_x) < x_span * 0.045:
+                stagger = not stagger
+            else:
+                stagger = False
+            last_label_x = pos
+
+            y_lbl_pos = y_max_val + (y_max_val - y_min_val) * (0.16 if stagger else 0.05)
+            ax0.text(
+                pos, y_lbl_pos, f"{pos:.1f}",
+                fontsize=7.5, color='#1a252f', fontweight='bold',
+                ha='center', va='bottom', rotation=45
+            )
+
+    # Скрываем подписи оси X на верхних панелях
+    for a in axes[:-1]:
+        plt.setp(a.get_xticklabels(), visible=False)
     axes[-1].set_xlabel(x_label, fontsize=10, fontweight='bold')
-    plt.tight_layout()
+
+    fig.subplots_adjust(left=0.10, right=0.90, top=0.93, bottom=0.08)
     return fig, detected_positions
                                
 # ============================ PLOTS ============================
@@ -4307,6 +4399,19 @@ def render_derivative_tab(cached, filtered_spectra, ordered_spectra):
     with c4:
         mark_peaks = st.checkbox("Mark hidden peaks", value=True, key="deriv_mark_peaks")
 
+    s1, s2 = st.columns(2)
+    with s1:
+        deriv_cmap = st.selectbox(
+            "Thermal color scale",
+            options=['coolwarm', 'RdBu_r', 'seismic', 'bwr', 'PiYG', 'Spectral_r'],
+            index=0, key="deriv_cmap_sel"
+        )
+    with s2:
+        marker_count = st.slider(
+            "Marker density (points)",
+            min_value=40, max_value=250, value=120, step=10, key="deriv_marker_count"
+        )
+
     if not show_d1 and not show_d2:
         st.info("Enable at least 1st or 2nd derivative to display the analysis.")
         st.markdown('</div>', unsafe_allow_html=True)
@@ -4319,8 +4424,9 @@ def render_derivative_tab(cached, filtered_spectra, ordered_spectra):
         cached['x_label'], y_lbl,
         show_d1=show_d1, show_d2=show_d2, invert_d2=invert_d2,
         mark_hidden_peaks=mark_peaks, peak_prominence_pct=prom_pct,
-        fig_width=max(cached['fig_width'], 8),
-        fig_height=max(cached['fig_height'] * 1.8, 6),
+        cmap_name=deriv_cmap, marker_count=marker_count,
+        fig_width=max(cached['fig_width'], 9),
+        fig_height=max(cached['fig_height'] * 2.0, 7),
         line_width=cached['line_width'],
         show_grid=cached['show_grid']
     )
