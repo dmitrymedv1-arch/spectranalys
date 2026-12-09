@@ -4452,6 +4452,469 @@ def render_derivative_tab(cached, filtered_spectra, ordered_spectra):
     plt.close(fig_deriv)
     st.markdown('</div>', unsafe_allow_html=True)
 
+# ============================ PUBLICATION MAPS & 2D-COS ============================
+
+def create_contour_marginal_plot(spectra_matrix, x_grid, y_values, x_label, y_label,
+                                 z_label, colormap='viridis', n_levels=20,
+                                 show_isolines=True, diff_mode=False,
+                                 slice_x=None, fig_width=10, fig_height=7.5):
+    from matplotlib.gridspec import GridSpec
+
+    data = np.array(spectra_matrix, dtype=float)
+    if diff_mode:
+        data = data - data[0:1, :]
+        z_label = f"Δ {z_label}"
+        max_abs = float(np.nanmax(np.abs(data))) if data.size else 1.0
+        if max_abs == 0 or not np.isfinite(max_abs):
+            max_abs = 1.0
+        vmin, vmax = -max_abs, max_abs
+    else:
+        vmin = float(np.nanmin(data)) if data.size else 0.0
+        vmax = float(np.nanmax(data)) if data.size else 1.0
+        if vmin == vmax:
+            vmax = vmin + 1.0
+
+    levels = np.linspace(vmin, vmax, int(n_levels))
+
+    fig = plt.figure(figsize=(fig_width, fig_height), facecolor='white')
+    gs = GridSpec(
+        2, 3, figure=fig,
+        width_ratios=[4.0, 1.3, 0.22],
+        height_ratios=[1.3, 4.0],
+        hspace=0.06, wspace=0.06
+    )
+
+    ax_top = fig.add_subplot(gs[0, 0])
+    ax_main = fig.add_subplot(gs[1, 0], sharex=ax_top)
+    ax_right = fig.add_subplot(gs[1, 1], sharey=ax_main)
+    cax = fig.add_subplot(gs[1, 2])
+
+    # 1. Основная контурная карта
+    X_mesh, Y_mesh = np.meshgrid(x_grid, y_values)
+    cf = ax_main.contourf(X_mesh, Y_mesh, data, levels=levels, cmap=colormap, extend='both')
+    if show_isolines:
+        ax_main.contour(X_mesh, Y_mesh, data, levels=levels[::2],
+                        colors='#1a252f', linewidths=0.45, alpha=0.45)
+
+    ax_main.set_xlabel(x_label, fontsize=11, fontweight='bold')
+    ax_main.set_ylabel(y_label, fontsize=11, fontweight='bold')
+    ax_main.tick_params(direction='in', length=5, width=1.0)
+
+    # 2. Верхняя панель: первый и последний спектры (для привязки к пикам)
+    ax_top.plot(x_grid, spectra_matrix[0], color='#2980b9', lw=1.2,
+                label=f"{y_values[0]:g}")
+    ax_top.plot(x_grid, spectra_matrix[-1], color='#c0392b', lw=1.2,
+                label=f"{y_values[-1]:g}")
+    ax_top.fill_between(x_grid, np.min(spectra_matrix[0]), spectra_matrix[0],
+                        color='#2980b9', alpha=0.10)
+    ax_top.set_ylabel("I (a.u.)", fontsize=9, fontweight='bold')
+    ax_top.legend(loc='upper right', fontsize=8, frameon=True, edgecolor='#1a252f', title=y_label, title_fontsize=7.5)
+    ax_top.tick_params(direction='in', length=4, width=0.9, labelbottom=False)
+    ax_top.grid(True, alpha=0.25, linestyle='--')
+
+    # 3. Правая панель: срез интенсивности вдоль параметра на выбранном X
+    if slice_x is None:
+        slice_idx = int(np.argmax(np.nanmax(np.abs(data), axis=0)))
+        slice_x = float(x_grid[slice_idx])
+    else:
+        slice_idx = int(np.argmin(np.abs(x_grid - slice_x)))
+        slice_x = float(x_grid[slice_idx])
+
+    slice_vals = data[:, slice_idx]
+    ax_main.axvline(slice_x, color='#ffffff' if not diff_mode else '#1a252f',
+                    linestyle='--', linewidth=1.1, alpha=0.85)
+    ax_top.axvline(slice_x, color='#2c3e50', linestyle='--', linewidth=0.9, alpha=0.6)
+
+    ax_right.plot(slice_vals, y_values, color='#c0392b', lw=1.5, marker='o',
+                  markersize=4, markerfacecolor='white', markeredgewidth=1.1)
+    if diff_mode:
+        ax_right.axvline(0, color='#2c3e50', linestyle=':', lw=0.9, alpha=0.7)
+    ax_right.set_xlabel(f"Slice @ {slice_x:.1f}", fontsize=9, fontweight='bold')
+    ax_right.tick_params(direction='in', length=4, width=0.9, labelleft=False)
+    ax_right.grid(True, alpha=0.25, linestyle='--')
+
+    # 4. Colorbar
+    cbar = fig.colorbar(cf, cax=cax)
+    cbar.set_label(z_label, fontsize=10, fontweight='bold')
+    cbar.ax.tick_params(labelsize=8.5, direction='in', length=3)
+
+    # Метки панелей (a), (b), (c)
+    ax_top.text(0.015, 0.88, "(a)", transform=ax_top.transAxes, fontsize=10, fontweight='bold', va='top')
+    ax_main.text(0.015, 0.96, "(b)", transform=ax_main.transAxes, fontsize=10, fontweight='bold',
+                 va='top', color='white' if not diff_mode else '#1a252f',
+                 bbox=dict(boxstyle='round,pad=0.2', facecolor='black' if not diff_mode else 'white', alpha=0.35, edgecolor='none'))
+    ax_right.text(0.06, 0.96, "(c)", transform=ax_right.transAxes, fontsize=10, fontweight='bold', va='top')
+
+    fig.subplots_adjust(left=0.10, right=0.90, top=0.95, bottom=0.10)
+    return fig
+
+
+def create_ridgeline_plot(spectra_matrix, x_grid, y_values, x_label, y_label,
+                          colormap='viridis', overlap=0.55, line_width=1.3,
+                          fill_opaque=True, fig_width=10, fig_height=7):
+    fig, ax = plt.subplots(figsize=(fig_width, fig_height), facecolor='white')
+    n = len(y_values)
+    cmap = plt.get_cmap(colormap)
+
+    # Нормируем высоту шага относительно максимума матрицы
+    max_h = float(np.nanmax(spectra_matrix) - np.nanmin(spectra_matrix))
+    if max_h == 0 or not np.isfinite(max_h):
+        max_h = 1.0
+    step = max_h * max(0.15, (1.0 - overlap))
+
+    yticks = []
+    yticklabels = []
+
+    # Рисуем сверху вниз, чтобы нижние (ближние) кривые перекрывали задние
+    for idx in range(n - 1, -1, -1):
+        y_base = idx * step
+        y_vals = spectra_matrix[idx] - np.nanmin(spectra_matrix[idx])
+        y_curve = y_base + y_vals
+        col = cmap(idx / max(1, n - 1))
+        z = (n - idx) * 2
+
+        if fill_opaque:
+            ax.fill_between(x_grid, y_base, y_curve, color='white', alpha=1.0, zorder=z)
+            ax.fill_between(x_grid, y_base, y_curve, color=col, alpha=0.22, zorder=z + 0.5)
+        else:
+            ax.fill_between(x_grid, y_base, y_curve, color=col, alpha=0.28, zorder=z)
+
+        ax.plot(x_grid, y_curve, color=col, linewidth=line_width, zorder=z + 1)
+        ax.axhline(y_base, color='#bdc3c7', linewidth=0.5, alpha=0.6, zorder=z - 0.5)
+        yticks.append(y_base)
+        yticklabels.append(f"{y_values[idx]:g}")
+
+    ax.set_yticks(yticks[::-1])
+    ax.set_yticklabels(yticklabels[::-1], fontsize=9, fontweight='bold')
+    ax.set_xlabel(x_label, fontsize=11, fontweight='bold')
+    ax.set_ylabel(y_label, fontsize=11, fontweight='bold')
+    ax.set_xlim(x_grid[0], x_grid[-1])
+    ax.tick_params(direction='in', length=5, width=1.0)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    ax.grid(axis='x', alpha=0.25, linestyle='--')
+    plt.tight_layout()
+    return fig
+
+
+def create_colormapped_waterfall(spectra_matrix, x_grid, y_values, x_label, y_label,
+                                 z_label, colormap='plasma', step_factor=0.6,
+                                 line_width=2.0, fig_width=10, fig_height=7):
+    from matplotlib.collections import LineCollection
+
+    fig, ax = plt.subplots(figsize=(fig_width, fig_height), facecolor='white')
+    n = len(y_values)
+    vmin = float(np.nanmin(spectra_matrix))
+    vmax = float(np.nanmax(spectra_matrix))
+    if vmin == vmax:
+        vmax = vmin + 1.0
+    norm = plt.Normalize(vmin=vmin, vmax=vmax)
+    cmap = plt.get_cmap(colormap)
+
+    step = (vmax - vmin) * step_factor
+    yticks = []
+    yticklabels = []
+
+    for idx in range(n):
+        y_raw = spectra_matrix[idx]
+        y_base = idx * step
+        y_plot = y_raw + y_base
+
+        points = np.array([x_grid, y_plot]).T.reshape(-1, 1, 2)
+        segments = np.concatenate([points[:-1], points[1:]], axis=1)
+        seg_vals = 0.5 * (y_raw[:-1] + y_raw[1:])
+
+        lc = LineCollection(segments, cmap=cmap, norm=norm, linewidth=line_width, zorder=idx + 2)
+        lc.set_array(seg_vals)
+        ax.add_collection(lc)
+
+        yticks.append(y_base + vmin)
+        yticklabels.append(f"{y_values[idx]:g}")
+
+    ax.set_xlim(x_grid[0], x_grid[-1])
+    ax.set_ylim(vmin - step * 0.2, (n - 1) * step + vmax + step * 0.25)
+    ax.set_yticks(yticks)
+    ax.set_yticklabels(yticklabels, fontsize=9, fontweight='bold')
+    ax.set_xlabel(x_label, fontsize=11, fontweight='bold')
+    ax.set_ylabel(y_label, fontsize=11, fontweight='bold')
+    ax.tick_params(direction='in', length=5, width=1.0)
+    ax.grid(True, alpha=0.25, linestyle='--')
+
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, pad=0.02)
+    cbar.set_label(z_label, fontsize=10, fontweight='bold')
+    cbar.ax.tick_params(labelsize=8.5, direction='in')
+    plt.tight_layout()
+    return fig
+
+
+def compute_2d_cos(spectra_matrix, x_grid, max_points=250):
+    data = np.array(spectra_matrix, dtype=float)
+    m, n = data.shape
+    if n > max_points:
+        idx = np.linspace(0, n - 1, max_points).astype(int)
+        data = data[:, idx]
+        x_sub = x_grid[idx]
+    else:
+        x_sub = x_grid.copy()
+
+    # Динамический спектр (вычитание среднего по серии)
+    mean_spec = np.mean(data, axis=0)
+    Y_dyn = data - mean_spec
+
+    # Синхронная матрица Φ
+    sync = (Y_dyn.T @ Y_dyn) / max(1, m - 1)
+
+    # Матрица преобразования Гильберта–Ноды N
+    j_idx = np.arange(m)[:, None]
+    k_idx = np.arange(m)[None, :]
+    with np.errstate(divide='ignore'):
+        N_mat = np.where(j_idx == k_idx, 0.0, 1.0 / (np.pi * (k_idx - j_idx)))
+
+    # Асинхронная матрица Ψ
+    async_mat = (Y_dyn.T @ N_mat @ Y_dyn) / max(1, m - 1)
+    return x_sub, mean_spec, sync, async_mat
+
+
+def create_2d_cos_plot(x_sub, mean_spec, matrix_2d, title, x_label,
+                       colormap='RdBu_r', n_levels=20, fig_size=7.5):
+    from matplotlib.gridspec import GridSpec
+
+    max_abs = float(np.nanmax(np.abs(matrix_2d))) if matrix_2d.size else 1.0
+    if max_abs == 0 or not np.isfinite(max_abs):
+        max_abs = 1.0
+    levels = np.linspace(-max_abs, max_abs, int(n_levels))
+
+    fig = plt.figure(figsize=(fig_size + 1.0, fig_size), facecolor='white')
+    gs = GridSpec(
+        2, 3, figure=fig,
+        width_ratios=[1.1, 4.0, 0.25],
+        height_ratios=[1.1, 4.0],
+        hspace=0.05, wspace=0.05
+    )
+
+    ax_top = fig.add_subplot(gs[0, 1])
+    ax_left = fig.add_subplot(gs[1, 0])
+    ax_main = fig.add_subplot(gs[1, 1], sharex=ax_top, sharey=ax_left)
+    cax = fig.add_subplot(gs[1, 2])
+
+    X_m, Y_m = np.meshgrid(x_sub, x_sub)
+    cf = ax_main.contourf(X_m, Y_m, matrix_2d, levels=levels, cmap=colormap, extend='both')
+    ax_main.contour(X_m, Y_m, matrix_2d, levels=levels[::2],
+                    colors='#1a252f', linewidths=0.4, alpha=0.45)
+    ax_main.plot([x_sub[0], x_sub[-1]], [x_sub[0], x_sub[-1]],
+                 color='#2c3e50', linestyle='--', linewidth=0.8, alpha=0.6)
+
+    ax_main.set_xlabel(f"ν₁ — {x_label}", fontsize=10, fontweight='bold')
+    ax_main.tick_params(direction='in', length=4, width=0.9, labelleft=False)
+
+    # Опорный средний спектр сверху и слева
+    ax_top.plot(x_sub, mean_spec, color='#2c3e50', lw=1.2)
+    ax_top.fill_between(x_sub, np.min(mean_spec), mean_spec, color='#34495e', alpha=0.12)
+    ax_top.set_title(title, fontsize=11, fontweight='bold', pad=8)
+    ax_top.tick_params(direction='in', length=3, labelbottom=False, labelleft=False)
+    ax_top.grid(True, alpha=0.2, linestyle='--')
+
+    ax_left.plot(mean_spec, x_sub, color='#2c3e50', lw=1.2)
+    ax_left.fill_betweenx(x_sub, np.min(mean_spec), mean_spec, color='#34495e', alpha=0.12)
+    ax_left.invert_xaxis()
+    ax_left.set_ylabel(f"ν₂ — {x_label}", fontsize=10, fontweight='bold')
+    ax_left.tick_params(direction='in', length=4, labelbottom=False)
+    ax_left.grid(True, alpha=0.2, linestyle='--')
+
+    cbar = fig.colorbar(cf, cax=cax)
+    cbar.ax.tick_params(labelsize=8, direction='in')
+
+    fig.subplots_adjust(left=0.12, right=0.90, top=0.92, bottom=0.10)
+    return fig
+
+
+@st.fragment
+def render_advanced_maps_tab(cached, filtered_spectra, ordered_spectra):
+    st.markdown('<div class="scientific-card">', unsafe_allow_html=True)
+    st.subheader("🗺️ Publication Maps, Ridgeline & 2D-COS")
+    st.markdown("*Contour/ΔI maps with marginal plots, Ridgeline/Waterfall stacks, and Noda 2D-COS correlation maps*")
+
+    if len(ordered_spectra) < 2:
+        st.warning("⚠️ Please load at least 2 spectra to build series maps.")
+        st.markdown('</div>', unsafe_allow_html=True)
+        return
+
+    # 1. Параметры серии (можно взять из Heatmaps или из имен файлов)
+    col_p1, col_p2, col_p3 = st.columns(3)
+    with col_p1:
+        y_axis_label = st.text_input("Parameter axis label", value=st.session_state.get('heatmap_y_label', 'Temperature (°C)'), key="adv_y_label")
+    with col_p2:
+        data_source = st.radio("Intensity data", ["Normalized", "Raw"], horizontal=True, key="adv_data_src")
+    with col_p3:
+        auto_from_name = st.checkbox("Extract parameter from filenames", value=True, key="adv_auto_name")
+
+    param_map = {}
+    for idx, name in enumerate(ordered_spectra):
+        if auto_from_name:
+            val = extract_number_from_filename(name)
+            param_map[name] = val if val is not None else float(idx + 1)
+        elif name in st.session_state.get('heatmap_params', {}):
+            param_map[name] = st.session_state.heatmap_params[name]
+        else:
+            param_map[name] = float(idx + 1)
+
+    spectra_matrix, spectra_norm_matrix, x_grid, y_values = prepare_heatmap_data(
+        filtered_spectra, ordered_spectra, param_map,
+        cached['norm_method'], cached['norm_range'], cached['x_ranges']
+    )
+    if spectra_matrix is None or len(y_values) < 2:
+        st.error("❌ Failed to prepare spectra matrix. Check X ranges.")
+        st.markdown('</div>', unsafe_allow_html=True)
+        return
+
+    # Сортировка по возрастанию параметра
+    order = np.argsort(y_values)
+    spectra_matrix = spectra_matrix[order]
+    spectra_norm_matrix = spectra_norm_matrix[order]
+    y_values = y_values[order]
+
+    active_matrix = spectra_norm_matrix if data_source == "Normalized" else spectra_matrix
+    z_label = f"Normalized {cached['y_label']}" if data_source == "Normalized" else cached['y_label']
+
+    st.markdown("---")
+    viz_type = st.radio(
+        "Select visualization format",
+        [
+            "1. Contour / ΔI-Map + Marginal Plots",
+            "2. Ridgeline (Joyplot) & Color-mapped Waterfall",
+            "3. 2D-COS (Synchronous & Asynchronous Maps)"
+        ],
+        horizontal=True,
+        key="adv_viz_type"
+    )
+
+    def _download_buttons(fig, prefix):
+        c_dl1, c_dl2 = st.columns(2)
+        with c_dl1:
+            buf_png = BytesIO()
+            fig.savefig(buf_png, format='png', dpi=600, bbox_inches='tight')
+            st.download_button(
+                "📥 Download PNG (600 dpi)", data=buf_png.getvalue(),
+                file_name=f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png",
+                mime="image/png", use_container_width=True, key=f"dl_png_{prefix}"
+            )
+        with c_dl2:
+            buf_svg = BytesIO()
+            fig.savefig(buf_svg, format='svg', bbox_inches='tight')
+            st.download_button(
+                "📥 Download Vector (SVG)", data=buf_svg.getvalue(),
+                file_name=f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.svg",
+                mime="image/svg+xml", use_container_width=True, key=f"dl_svg_{prefix}"
+            )
+
+    # --- РЕЖИМ 1: CONTOUR / ΔI-MAP + MARGINALS ---
+    if viz_type.startswith("1."):
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            diff_mode = st.checkbox("Difference map (ΔI = I - I₀)", value=False, key="adv_diff_mode")
+        with c2:
+            show_iso = st.checkbox("Show contour isolines", value=True, key="adv_show_iso")
+        with c3:
+            n_levels = st.slider("Contour levels", 8, 40, 20, 2, key="adv_n_levels")
+        with c4:
+            default_cmap = 'RdBu_r' if diff_mode else 'viridis'
+            cmap_list = ['viridis', 'plasma', 'inferno', 'magma', 'RdBu_r', 'coolwarm', 'Spectral_r', 'turbo']
+            cmap_sel = st.selectbox("Colormap", cmap_list, index=cmap_list.index(default_cmap), key="adv_cmap1")
+
+        slice_x = st.slider(
+            f"Vertical slice position ({cached['x_label']}) for right panel",
+            min_value=float(x_grid[0]), max_value=float(x_grid[-1]),
+            value=float(x_grid[int(np.argmax(np.nanmax(active_matrix, axis=0)))]),
+            key="adv_slice_x"
+        )
+
+        fig = create_contour_marginal_plot(
+            active_matrix, x_grid, y_values, cached['x_label'], y_axis_label, z_label,
+            colormap=cmap_sel, n_levels=n_levels, show_isolines=show_iso,
+            diff_mode=diff_mode, slice_x=slice_x
+        )
+        st.pyplot(fig)
+        _download_buttons(fig, "contour_marginal_diff" if diff_mode else "contour_marginal")
+        plt.close(fig)
+
+    # --- РЕЖИМ 2: RIDGELINE & WATERFALL ---
+    elif viz_type.startswith("2."):
+        sub_mode = st.radio("Stack style", ["Ridgeline (Joyplot)", "Color-mapped Waterfall"], horizontal=True, key="adv_stack_style")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            cmap_sel = st.selectbox("Colormap", ['viridis', 'plasma', 'coolwarm', 'RdYlBu_r', 'Spectral_r', 'turbo'], key="adv_cmap2")
+        with c2:
+            if sub_mode == "Ridgeline (Joyplot)":
+                overlap = st.slider("Overlap factor", 0.0, 0.85, 0.55, 0.05, key="adv_overlap")
+            else:
+                step_factor = st.slider("Vertical step factor", 0.2, 1.5, 0.6, 0.05, key="adv_wf_step")
+        with c3:
+            if sub_mode == "Ridgeline (Joyplot)":
+                fill_opaque = st.checkbox("Opaque occlusion fill", value=True, key="adv_opaque")
+            else:
+                wf_lw = st.slider("Line width", 1.0, 4.0, 2.0, 0.2, key="adv_wf_lw")
+
+        if sub_mode == "Ridgeline (Joyplot)":
+            fig = create_ridgeline_plot(
+                active_matrix, x_grid, y_values, cached['x_label'], y_axis_label,
+                colormap=cmap_sel, overlap=overlap, line_width=cached['line_width'],
+                fill_opaque=fill_opaque
+            )
+            st.pyplot(fig)
+            _download_buttons(fig, "ridgeline_plot")
+            plt.close(fig)
+        else:
+            fig = create_colormapped_waterfall(
+                active_matrix, x_grid, y_values, cached['x_label'], y_axis_label, z_label,
+                colormap=cmap_sel, step_factor=step_factor, line_width=wf_lw
+            )
+            st.pyplot(fig)
+            _download_buttons(fig, "colormapped_waterfall")
+            plt.close(fig)
+
+    # --- РЕЖИМ 3: 2D-COS ---
+    else:
+        if len(y_values) < 3:
+            st.warning("⚠️ 2D-COS requires at least 3 spectra in the perturbation series.")
+            st.markdown('</div>', unsafe_allow_html=True)
+            return
+
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            cos_cmap = st.selectbox("Diverging colormap", ['RdBu_r', 'coolwarm', 'seismic', 'PiYG', 'bwr'], key="adv_cos_cmap")
+        with c2:
+            cos_levels = st.slider("Contour levels", 10, 40, 20, 2, key="adv_cos_levels")
+        with c3:
+            cos_res = st.slider("Grid resolution (points)", 100, 350, 200, 25, key="adv_cos_res")
+
+        with st.spinner("Computing Synchronous (Φ) and Asynchronous (Ψ) 2D-COS maps..."):
+            x_sub, mean_spec, sync_mat, async_mat = compute_2d_cos(active_matrix, x_grid, max_points=cos_res)
+
+        col_s, col_a = st.columns(2)
+        with col_s:
+            fig_sync = create_2d_cos_plot(
+                x_sub, mean_spec, sync_mat,
+                "Synchronous 2D-COS (Φ)", cached['x_label'],
+                colormap=cos_cmap, n_levels=cos_levels
+            )
+            st.pyplot(fig_sync)
+            _download_buttons(fig_sync, "2DCOS_synchronous")
+            plt.close(fig_sync)
+
+        with col_a:
+            fig_async = create_2d_cos_plot(
+                x_sub, mean_spec, async_mat,
+                "Asynchronous 2D-COS (Ψ)", cached['x_label'],
+                colormap=cos_cmap, n_levels=cos_levels
+            )
+            st.pyplot(fig_async)
+            _download_buttons(fig_async, "2DCOS_asynchronous")
+            plt.close(fig_async)
+
+    st.markdown('</div>', unsafe_allow_html=True)
+
 # ============================ MAIN ============================
 
 def main():
@@ -5136,7 +5599,8 @@ def main():
             "Compare Two Spectra",
             "Spectral Markers",
             "3D Graphs",
-            "Heatmaps"
+            "Heatmaps",
+            "Publication Maps & 2D-COS"
         ]
 
         current_tab = st.session_state.active_tab
@@ -5174,6 +5638,8 @@ def main():
             render_3d_tab(cached, filtered_spectra, ordered_spectra)
         elif selected_tab == "Heatmaps":
             render_heatmap_tab(cached, filtered_spectra, ordered_spectra)
+        elif selected_tab == "Publication Maps & 2D-COS":
+            render_advanced_maps_tab(cached, filtered_spectra, ordered_spectra)
 
         st.markdown("---")
         st.markdown('<div class="scientific-card">', unsafe_allow_html=True)
