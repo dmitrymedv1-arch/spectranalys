@@ -1124,6 +1124,7 @@ def create_derivative_plot(x, y, d1, d2, name, color, x_label, y_label,
                            cmap_name='coolwarm', marker_count=120,
                            fig_width=10, fig_height=8, line_width=1.5, show_grid=True):
     from matplotlib.gridspec import GridSpec
+    from matplotlib.collections import LineCollection
 
     n_panels = 1 + int(show_d1) + int(show_d2)
     height_ratios = [1.35] + [1.0] * (n_panels - 1)
@@ -1167,18 +1168,14 @@ def create_derivative_plot(x, y, d1, d2, name, color, x_label, y_label,
         norm = plt.Normalize(vmin=-max_abs, vmax=max_abs)
         cmap = plt.get_cmap(cmap_name)
 
-        # Тонкая базовая линия + нулевая ось
+        # Нулевая ось + градиентная линия (LineCollection)
         ax.axhline(0, color='#2c3e50', linestyle='--', linewidth=1.0, alpha=0.85, zorder=2)
-        ax.plot(x_arr, y_arr, color='#7f8c8d', linewidth=0.9, alpha=0.75, zorder=3)
-
-        # Прореживание маркеров, чтобы кружки оставались четкими и не сливались
-        step = max(1, len(x_arr) // int(marker_count))
-        x_m = x_arr[::step]
-        y_m = y_arr[::step]
-        sc = ax.scatter(
-            x_m, y_m, c=y_m, cmap=cmap, norm=norm,
-            s=34, edgecolors='#2c3e50', linewidths=0.45, zorder=4
-        )
+        points = np.array([x_arr, y_arr]).T.reshape(-1, 1, 2)
+        segments = np.concatenate([points[:-1], points[1:]], axis=1)
+        seg_vals = 0.5 * (y_arr[:-1] + y_arr[1:])
+        lc = LineCollection(segments, cmap=cmap, norm=norm, linewidth=max(line_width * 1.4, 2.0), zorder=4)
+        lc.set_array(seg_vals)
+        ax.add_collection(lc)
 
         # Аккуратная плашка со статистикой в верхнем левом углу
         ax.text(
@@ -1199,7 +1196,7 @@ def create_derivative_plot(x, y, d1, d2, name, color, x_label, y_label,
             sp.set_linewidth(1.2)
 
         # Colorbar справа
-        cbar = fig.colorbar(sc, cax=cax)
+        cbar = fig.colorbar(lc, cax=cax)
         cbar.set_label(cbar_label, fontsize=9, fontweight='bold')
         cbar.ax.tick_params(labelsize=8, direction='in', length=3)
         cbar.outline.set_edgecolor('#1a252f')
@@ -4399,18 +4396,12 @@ def render_derivative_tab(cached, filtered_spectra, ordered_spectra):
     with c4:
         mark_peaks = st.checkbox("Mark hidden peaks", value=True, key="deriv_mark_peaks")
 
-    s1, s2 = st.columns(2)
-    with s1:
-        deriv_cmap = st.selectbox(
-            "Thermal color scale",
-            options=['coolwarm', 'RdBu_r', 'seismic', 'bwr', 'PiYG', 'Spectral_r'],
-            index=0, key="deriv_cmap_sel"
-        )
-    with s2:
-        marker_count = st.slider(
-            "Marker density (points)",
-            min_value=40, max_value=250, value=120, step=10, key="deriv_marker_count"
-        )
+    deriv_cmap = st.selectbox(
+        "Thermal color scale",
+        options=['coolwarm', 'RdBu_r', 'seismic', 'bwr', 'PiYG', 'Spectral_r'],
+        index=0, key="deriv_cmap_sel"
+    )
+    marker_count = 120
 
     if not show_d1 and not show_d2:
         st.info("Enable at least 1st or 2nd derivative to display the analysis.")
