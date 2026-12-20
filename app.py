@@ -513,6 +513,69 @@ def despike_whitaker_hayes(y, kernel_size=3, threshold=8.0):
         return y
     return _whitaker_hayes_spectrum(y, int(kernel_size), float(threshold))
 
+def denoise_wavelet(y, wavelet='db4', level=None, threshold_mode='soft'):
+    """Wavelet Shrinkage Denoising (WSD) с адаптивным порогом VisuShrink (MAD)."""
+    y = np.asarray(y, dtype=float)
+    try:
+        import pywt
+    except ImportError:
+        # Fallback на SavGol, если PyWavelets не установлен
+        return savgol_filter(y, window_length=min(9, len(y) if len(y) % 2 == 1 else len(y) - 1), polyorder=3)
+    if level is None:
+        max_lvl = pywt.dwt_max_level(len(y), pywt.Wavelet(wavelet).dec_len)
+        level = max(1, min(4, max_lvl))
+    coeffs = pywt.wavedec(y, wavelet, level=level)
+    detail_finest = coeffs[-1]
+    sigma = np.median(np.abs(detail_finest)) / 0.6745 if len(detail_finest) > 0 else 0.0
+    uthresh = sigma * np.sqrt(2.0 * np.log(max(len(y), 2)))
+    new_coeffs = [coeffs[0]]
+    for c in coeffs[1:]:
+        new_coeffs.append(pywt.threshold(c, value=uthresh, mode=threshold_mode))
+    rec = pywt.waverec(new_coeffs, wavelet)
+    return rec[:len(y)]
+
+
+def denoise_kalman(y, process_var=1e-4, measurement_var=1e-2):
+    """Одномерный адаптивный фильтр Калмана для сглаживания спектров."""
+    y = np.asarray(y, dtype=float)
+    n = len(y)
+    if n < 2:
+        return y
+    x_hat = np.zeros(n)
+    p = np.zeros(n)
+    x_hat[0] = y[0]
+    p[0] = 1.0
+    q = float(process_var)
+    r = float(measurement_var)
+    for k in range(1, n):
+        # Predict
+        x_pred = x_hat[k - 1]
+        p_pred = p[k - 1] + q
+        # Update
+        k_gain = p_pred / (p_pred + r)
+        x_hat[k] = x_pred + k_gain * (y[k] - x_pred)
+        p[k] = (1.0 - k_gain) * p_pred
+    return x_hat
+
+
+def auto_estimate_airpls_params(y):
+    """
+    Быстрая оценка оптимальных параметров (lambda, max_iter, diff_order, tol) для airPLS/arPLS
+    на основе статистики шума, динамического диапазона и кривизны фона.
+    """
+    y = np.asarray(y, dtype=float)
+    if len(y) < 10:
+        return {'lam': 1e5, 'max_iter': 50, 'diff_order': 2, 'tol': 1e-3}
+    y_norm = (y - np.min(y)) / (np.max(y) - np.min(y) + 1e-12)
+    diff1 = np.diff(y_norm)
+    noise_sigma = np.median(np.abs(diff1 - np.median(diff1))) / 0.6745
+    diff2 = np.diff(y_norm, n=2)
+    curvature = np.percentile(np.abs(diff2), 50)
+    # Адаптивный выбор lambda (чем выше шум и мягче фон, тем больше lambda)
+    log_lam = 4.5 + np.clip(noise_sigma * 25.0, 0.0, 2.5) - np.clip(curvature * 15.0, 0.0, 1.0)
+    lam = float(10 ** np.clip(log_lam, 3.5, 7.5))
+    return {'lam': lam, 'max_iter': 50, 'diff_order': 2, 'tol': 1e-3}
+
 
 def denoise_spectrum(y, params):
     from scipy.signal import savgol_filter
@@ -556,6 +619,18 @@ def denoise_spectrum(y, params):
                 window = getattr(np, ktype)(ksize)
             smoothed = np.convolve(window / window.sum(), padded, mode='valid')
             return smoothed[int(ksize / 2):-int(ksize / 2)]
+        elif method == 'Wavelet (WSD)':
+            return denoise_wavelet(
+                y,
+                wavelet=params.get('denoise_wavelet', 'db4'),
+                threshold_mode=params.get('denoise_wavelet_mode', 'soft')
+            )
+        elif method == 'Kalman':
+            return denoise_kalman(
+                y,
+                process_var=float(params.get('denoise_kalman_q', 1e-4)),
+                measurement_var=float(params.get('denoise_kalman_r', 1e-2))
+            )
         else:
             return y
     except Exception:
@@ -2539,6 +2614,95 @@ def prepare_3d_data(spectra_dict, ordered_spectra, graph3d_params, x_ranges, nor
         return None, None, None, None, None
     return np.array(spectra_matrix), np.array(spectra_norm_matrix), common_x, np.array(y_values), colors
 
+def _style_journal_3d_axes(ax, x_label, y_label, z_label, azimuth, elevation, show_grid=False):
+    """Оформление 3D-осей в стиле научных журналов (без тяжелой клетки)."""
+    ax.xaxis.pane.fill = False
+    ax.yaxis.pane.fill = False
+    ax.zaxis.pane.fill = False
+    ax.xaxis.pane.set_edgecolor('#d0d7de')
+    ax.yaxis.pane.set_edgecolor('#d0d7de')
+    ax.zaxis.pane.set_edgecolor('#d0d7de')
+    ax.xaxis.pane.set_alpha(0.3)
+    ax.yaxis.pane.set_alpha(0.3)
+    ax.zaxis.pane.set_alpha(0.3)
+    ax.set_xlabel(x_label, fontsize=11, fontweight='bold', labelpad=10)
+    ax.set_ylabel(y_label, fontsize=11, fontweight='bold', labelpad=10)
+    ax.set_zlabel(z_label, fontsize=11, fontweight='bold', labelpad=10)
+    ax.tick_params(axis='both', which='major', labelsize=9)
+    ax.view_init(elev=elevation, azim=azimuth)
+    ax.grid(show_grid, alpha=0.25, linestyle='--')
+
+
+def create_3d_surface_plot(X, Y, Z, x_label, y_label, z_label, colormap,
+                           azimuth, elevation, show_grid=False, fig_width=10, fig_height=7.5,
+                           title="", show_contour_proj=True, shade=True):
+    fig = plt.figure(figsize=(fig_width, fig_height), facecolor='white')
+    ax = fig.add_subplot(111, projection='3d')
+    X_grid, Y_grid = np.meshgrid(X, Y)
+    z_min = float(np.nanmin(Z))
+    z_max = float(np.nanmax(Z))
+    z_span = max(z_max - z_min, 1e-9)
+    z_offset = z_min - z_span * 0.28
+
+    surf = ax.plot_surface(
+        X_grid, Y_grid, Z, cmap=colormap,
+        linewidth=0, antialiased=True, alpha=0.92, shade=shade, rstride=1, cstride=1
+    )
+    if show_contour_proj:
+        ax.contourf(X_grid, Y_grid, Z, zdir='z', offset=z_offset, cmap=colormap, levels=24, alpha=0.85)
+        ax.set_zlim(z_offset, z_max + z_span * 0.05)
+
+    _style_journal_3d_axes(ax, x_label, y_label, z_label, azimuth, elevation, show_grid=show_grid)
+    cbar = fig.colorbar(surf, ax=ax, shrink=0.55, aspect=20, pad=0.08)
+    cbar.set_label(z_label, fontsize=10, fontweight='bold')
+    cbar.ax.tick_params(labelsize=8.5)
+    if title:
+        ax.set_title(title, fontsize=12, fontweight='bold', pad=14)
+    plt.tight_layout()
+    return fig
+
+
+def create_3d_line_plot(X, Y, Z, colors, x_label, y_label, z_label,
+                        azimuth, elevation, line_width=1.5, show_grid=False,
+                        fig_width=10, fig_height=7.5, title=""):
+    fig = plt.figure(figsize=(fig_width, fig_height), facecolor='white')
+    ax = fig.add_subplot(111, projection='3d')
+    for i in range(len(Z)):
+        y_pos = np.full_like(X, Y[i])
+        ax.plot(X, y_pos, Z[i], color=colors[i], linewidth=line_width, alpha=0.9)
+    _style_journal_3d_axes(ax, x_label, y_label, z_label, azimuth, elevation, show_grid=show_grid)
+    if title:
+        ax.set_title(title, fontsize=12, fontweight='bold', pad=14)
+    plt.tight_layout()
+    return fig
+
+
+def create_3d_waterfall_ribbon_plot(X, Y, Z, colors, x_label, y_label, z_label,
+                                    azimuth, elevation, line_width=1.4, fill_alpha=0.35,
+                                    show_grid=False, fig_width=10, fig_height=7.5, title=""):
+    """3D Waterfall с полупрозрачными лентами (Ribbon / Stacked Area) для научных публикаций."""
+    fig = plt.figure(figsize=(fig_width, fig_height), facecolor='white')
+    ax = fig.add_subplot(111, projection='3d')
+    z_floor = float(np.nanmin(Z))
+    verts = []
+    for i in range(len(Z)):
+        xs = X
+        zs = np.maximum(Z[i], z_floor)
+        poly = [(xs[0], z_floor)] + list(zip(xs, zs)) + [(xs[-1], z_floor)]
+        verts.append(poly)
+        y_pos = np.full_like(xs, Y[i])
+        ax.plot(xs, y_pos, zs, color=colors[i], linewidth=line_width, alpha=0.95)
+    poly_col = PolyCollection(verts, facecolors=colors, alpha=fill_alpha, edgecolors='none')
+    ax.add_collection3d(poly_col, zs=Y, zdir='y')
+    ax.set_xlim(float(X[0]), float(X[-1]))
+    ax.set_ylim(float(np.min(Y)), float(np.max(Y)))
+    ax.set_zlim(z_floor, float(np.nanmax(Z)) * 1.05)
+    _style_journal_3d_axes(ax, x_label, y_label, z_label, azimuth, elevation, show_grid=show_grid)
+    if title:
+        ax.set_title(title, fontsize=12, fontweight='bold', pad=14)
+    plt.tight_layout()
+    return fig
+
 
 def create_3d_surface_plot(X, Y, Z, x_label, y_label, z_label, colormap,
                            azimuth, elevation, show_grid=True, fig_width=10, fig_height=8,
@@ -3484,10 +3648,11 @@ def render_markers_tab(cached, filtered_spectra):
 
 
 @st.fragment
+@st.fragment
 def render_3d_tab(cached, filtered_spectra, ordered_spectra):
     st.markdown('<div class="scientific-card">', unsafe_allow_html=True)
-    st.subheader("🎲 3D Visualization")
-    st.markdown("*Three-dimensional representation of spectral evolution as function of parameter*")
+    st.subheader("🎲 3D Visualization (Journal-Ready)")
+    st.markdown("*Three-dimensional representation of spectral evolution with contour projections, waterfall ribbons, and vector export*")
 
     enable_3d = st.checkbox(
         "3D Graphs - Create 3D graphs",
@@ -3504,16 +3669,25 @@ def render_3d_tab(cached, filtered_spectra, ordered_spectra):
     st.markdown("#### 📐 3D Axis Labels")
     col1, col2, col3 = st.columns(3)
     with col1:
-        graph3d_x_label = st.text_input("X-axis label (Raman shift)",
-                                        value=st.session_state.graph3d_x_label, key="graph3d_x_label_input")
+        graph3d_x_label = st.text_input(
+            "X-axis label (Raman shift)",
+            value=st.session_state.graph3d_x_label,
+            key="graph3d_x_label_input"
+        )
         st.session_state.graph3d_x_label = graph3d_x_label
     with col2:
-        graph3d_y_label = st.text_input("Y-axis label (Parameter)",
-                                        value=st.session_state.graph3d_y_label, key="graph3d_y_label_input")
+        graph3d_y_label = st.text_input(
+            "Y-axis label (Parameter)",
+            value=st.session_state.graph3d_y_label,
+            key="graph3d_y_label_input"
+        )
         st.session_state.graph3d_y_label = graph3d_y_label
     with col3:
-        graph3d_z_label = st.text_input("Z-axis label (Intensity)",
-                                        value=st.session_state.graph3d_z_label, key="graph3d_z_label_input")
+        graph3d_z_label = st.text_input(
+            "Z-axis label (Intensity)",
+            value=st.session_state.graph3d_z_label,
+            key="graph3d_z_label_input"
+        )
         st.session_state.graph3d_z_label = graph3d_z_label
 
     st.markdown("#### 📍 Parameter Values for Y-axis")
@@ -3521,7 +3695,8 @@ def render_3d_tab(cached, filtered_spectra, ordered_spectra):
 
     use_filename_values_3d = st.checkbox(
         "📄 Extract numbers from filenames for Y-axis",
-        value=False, key="use_filename_values_3d",
+        value=False,
+        key="use_filename_values_3d",
         help="Automatically extract numeric values from filenames"
     )
 
@@ -3538,7 +3713,11 @@ def render_3d_tab(cached, filtered_spectra, ordered_spectra):
         display_name = name.replace('.txt', '')
         default_value = st.session_state.graph3d_params.get(name, len(graph3d_params_temp) + 1.0)
         graph3d_params_temp[name] = st.number_input(
-            f"{display_name}", value=default_value, step=0.01, format="%.2f", key=f"graph3d_{name}"
+            f"{display_name}",
+            value=default_value,
+            step=0.01,
+            format="%.2f",
+            key=f"graph3d_{name}"
         )
 
     if use_filename_values_3d:
@@ -3550,25 +3729,62 @@ def render_3d_tab(cached, filtered_spectra, ordered_spectra):
                 extracted_data.append({'Filename': name, 'Extracted Value': value})
             else:
                 extracted_data.append({'Filename': name, 'Extracted Value': '❌ No number found'})
-        extracted_df = pd.DataFrame(extracted_data)
-        st.dataframe(extracted_df, use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(extracted_data), use_container_width=True, hide_index=True)
 
     st.session_state.graph3d_params = graph3d_params_temp
 
-    st.markdown("#### 🎯 Viewing Angle Settings")
+    st.markdown("#### 🎨 Journal Style & Camera Settings")
+    c_p1, c_p2, c_p3 = st.columns(3)
+    with c_p1:
+        if st.button("📐 Isometric (-60°, 30°)", use_container_width=True, key="cam_iso"):
+            st.session_state.graph3d_azimuth = -60
+            st.session_state.graph3d_elevation = 30
+    with c_p2:
+        if st.button("📏 Side Profile (-90°, 12°)", use_container_width=True, key="cam_side"):
+            st.session_state.graph3d_azimuth = -90
+            st.session_state.graph3d_elevation = 12
+    with c_p3:
+        if st.button("🧭 Top View (-90°, 85°)", use_container_width=True, key="cam_top"):
+            st.session_state.graph3d_azimuth = -90
+            st.session_state.graph3d_elevation = 85
+
     col1, col2 = st.columns(2)
     with col1:
         graph3d_azimuth = st.slider(
-            "Azimuth (rotation)", min_value=-180, max_value=180,
-            value=st.session_state.graph3d_azimuth, step=5, key="graph3d_azimuth_slider"
+            "Azimuth (rotation)",
+            min_value=-180, max_value=180,
+            value=int(st.session_state.graph3d_azimuth),
+            step=5,
+            key="graph3d_azimuth_slider"
         )
         st.session_state.graph3d_azimuth = graph3d_azimuth
     with col2:
         graph3d_elevation = st.slider(
-            "Elevation (height)", min_value=0, max_value=90,
-            value=st.session_state.graph3d_elevation, step=5, key="graph3d_elevation_slider"
+            "Elevation (height)",
+            min_value=0, max_value=90,
+            value=int(st.session_state.graph3d_elevation),
+            step=5,
+            key="graph3d_elevation_slider"
         )
         st.session_state.graph3d_elevation = graph3d_elevation
+
+    c_s1, c_s2, c_s3, c_s4 = st.columns(4)
+    with c_s1:
+        cmap_options = ['viridis', 'inferno', 'magma', 'plasma', 'cividis', 'RdBu_r', 'coolwarm']
+        cur_cmap = st.session_state.get('graph3d_colormap', st.session_state.get('heatmap_colormap', 'viridis'))
+        graph3d_colormap = st.selectbox(
+            "Colormap",
+            options=cmap_options,
+            index=cmap_options.index(cur_cmap) if cur_cmap in cmap_options else 0,
+            key="graph3d_colormap_select"
+        )
+        st.session_state.graph3d_colormap = graph3d_colormap
+    with c_s2:
+        show_contour_proj = st.checkbox("2D Contour Projection", value=True, key="graph3d_contour_proj")
+    with c_s3:
+        surface_shade = st.checkbox("Soft Surface Shading", value=True, key="graph3d_shade")
+    with c_s4:
+        ribbon_alpha = st.slider("Ribbon fill alpha", 0.10, 0.80, 0.35, 0.05, key="graph3d_ribbon_alpha")
 
     if st.button("🚀 Create Graphs", use_container_width=True, key="create_3d_graphs_button"):
         with st.spinner("Generating 3D graphs..."):
@@ -3597,6 +3813,31 @@ def render_3d_tab(cached, filtered_spectra, ordered_spectra):
                 st.session_state.graph3d_created = False
         st.rerun(scope="fragment")
 
+    def _download_3d_buttons(fig, prefix):
+        c_dl1, c_dl2 = st.columns(2)
+        with c_dl1:
+            buf_png = BytesIO()
+            fig.savefig(buf_png, format='png', dpi=600, bbox_inches='tight')
+            st.download_button(
+                "📥 Download PNG (600 dpi)",
+                data=buf_png.getvalue(),
+                file_name=f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png",
+                mime="image/png",
+                use_container_width=True,
+                key=f"dl_3d_png_{prefix}"
+            )
+        with c_dl2:
+            buf_svg = BytesIO()
+            fig.savefig(buf_svg, format='svg', bbox_inches='tight')
+            st.download_button(
+                "📥 Download Vector (SVG)",
+                data=buf_svg.getvalue(),
+                file_name=f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.svg",
+                mime="image/svg+xml",
+                use_container_width=True,
+                key=f"dl_3d_svg_{prefix}"
+            )
+
     if st.session_state.get('graph3d_created', False):
         spectra_matrix = st.session_state.get('graph3d_spectra_matrix')
         spectra_norm_matrix = st.session_state.get('graph3d_spectra_norm_matrix')
@@ -3608,115 +3849,93 @@ def render_3d_tab(cached, filtered_spectra, ordered_spectra):
         graph3d_z_label = st.session_state.get('graph3d_z_label', 'Intensity (a.u.)')
         graph3d_azimuth = st.session_state.get('graph3d_azimuth', -60)
         graph3d_elevation = st.session_state.get('graph3d_elevation', 30)
-        heatmap_colormap = st.session_state.get('heatmap_colormap', 'viridis')
+        graph3d_colormap = st.session_state.get('graph3d_colormap', 'viridis')
 
         if spectra_matrix is not None and x_grid is not None and y_values is not None:
-            st.markdown("#### 3D Surface Plot (Original Intensity)")
+            st.markdown("#### 1. 3D Surface + Contour Projection (Original Intensity)")
             fig_surface_orig = create_3d_surface_plot(
                 x_grid, y_values, spectra_matrix,
                 graph3d_x_label, graph3d_y_label, graph3d_z_label,
-                heatmap_colormap, graph3d_azimuth, graph3d_elevation,
-                show_grid=cached['show_grid'],
-                fig_width=cached['fig_width'] + 2, fig_height=cached['fig_height'] + 1,
-                title="3D Surface Plot - Original Intensity"
+                graph3d_colormap, graph3d_azimuth, graph3d_elevation,
+                show_grid=False,
+                fig_width=cached['fig_width'] + 2, fig_height=cached['fig_height'] + 1.5,
+                title="3D Surface - Original Intensity",
+                show_contour_proj=show_contour_proj,
+                shade=surface_shade
             )
             st.pyplot(fig_surface_orig)
-            buf = BytesIO()
-            fig_surface_orig.savefig(buf, format='png', dpi=600, bbox_inches='tight')
-            buf.seek(0)
-            b64 = base64.b64encode(buf.getvalue()).decode()
-            st.markdown(f"""
-            <div style="text-align: center; margin-top: 0.5rem; margin-bottom: 1.5rem;">
-                <a href="data:image/png;base64,{b64}" download="3d_surface_original_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png">
-                    <button style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
-                                   color: white; border: none; border-radius: 8px; 
-                                   padding: 0.4rem 1rem; cursor: pointer; font-size: 0.9rem;">
-                        📥 Download Surface Plot (Original) (PNG, 600 dpi)
-                    </button>
-                </a>
-            </div>
-            """, unsafe_allow_html=True)
+            _download_3d_buttons(fig_surface_orig, "3d_surface_original")
             plt.close(fig_surface_orig)
 
-            st.markdown("#### 3D Surface Plot (Normalized Intensity)")
+            st.markdown("#### 2. 3D Surface + Contour Projection (Normalized Intensity)")
             fig_surface_norm = create_3d_surface_plot(
                 x_grid, y_values, spectra_norm_matrix,
                 graph3d_x_label, graph3d_y_label, f"Normalized {graph3d_z_label}",
-                heatmap_colormap, graph3d_azimuth, graph3d_elevation,
-                show_grid=cached['show_grid'],
-                fig_width=cached['fig_width'] + 2, fig_height=cached['fig_height'] + 1,
-                title="3D Surface Plot - Normalized Intensity"
+                graph3d_colormap, graph3d_azimuth, graph3d_elevation,
+                show_grid=False,
+                fig_width=cached['fig_width'] + 2, fig_height=cached['fig_height'] + 1.5,
+                title="3D Surface - Normalized Intensity",
+                show_contour_proj=show_contour_proj,
+                shade=surface_shade
             )
             st.pyplot(fig_surface_norm)
-            buf = BytesIO()
-            fig_surface_norm.savefig(buf, format='png', dpi=600, bbox_inches='tight')
-            buf.seek(0)
-            b64 = base64.b64encode(buf.getvalue()).decode()
-            st.markdown(f"""
-            <div style="text-align: center; margin-top: 0.5rem; margin-bottom: 1.5rem;">
-                <a href="data:image/png;base64,{b64}" download="3d_surface_normalized_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png">
-                    <button style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
-                                   color: white; border: none; border-radius: 8px; 
-                                   padding: 0.4rem 1rem; cursor: pointer; font-size: 0.9rem;">
-                        📥 Download Surface Plot (Normalized) (PNG, 600 dpi)
-                    </button>
-                </a>
-            </div>
-            """, unsafe_allow_html=True)
+            _download_3d_buttons(fig_surface_norm, "3d_surface_normalized")
             plt.close(fig_surface_norm)
 
-            st.markdown("#### 3D Line Plot (Original Intensity)")
+            st.markdown("#### 3. 3D Waterfall Ribbon (Original Intensity)")
+            fig_ribbon_orig = create_3d_waterfall_ribbon_plot(
+                x_grid, y_values, spectra_matrix, colors,
+                graph3d_x_label, graph3d_y_label, graph3d_z_label,
+                graph3d_azimuth, graph3d_elevation,
+                line_width=cached['line_width'],
+                fill_alpha=ribbon_alpha,
+                show_grid=False,
+                fig_width=cached['fig_width'] + 2, fig_height=cached['fig_height'] + 1.5,
+                title="3D Waterfall Ribbon - Original Intensity"
+            )
+            st.pyplot(fig_ribbon_orig)
+            _download_3d_buttons(fig_ribbon_orig, "3d_waterfall_ribbon_original")
+            plt.close(fig_ribbon_orig)
+
+            st.markdown("#### 4. 3D Waterfall Ribbon (Normalized Intensity)")
+            fig_ribbon_norm = create_3d_waterfall_ribbon_plot(
+                x_grid, y_values, spectra_norm_matrix, colors,
+                graph3d_x_label, graph3d_y_label, f"Normalized {graph3d_z_label}",
+                graph3d_azimuth, graph3d_elevation,
+                line_width=cached['line_width'],
+                fill_alpha=ribbon_alpha,
+                show_grid=False,
+                fig_width=cached['fig_width'] + 2, fig_height=cached['fig_height'] + 1.5,
+                title="3D Waterfall Ribbon - Normalized Intensity"
+            )
+            st.pyplot(fig_ribbon_norm)
+            _download_3d_buttons(fig_ribbon_norm, "3d_waterfall_ribbon_normalized")
+            plt.close(fig_ribbon_norm)
+
+            st.markdown("#### 5. 3D Line Plot (Original Intensity)")
             fig_line_orig = create_3d_line_plot(
                 x_grid, y_values, spectra_matrix, colors,
                 graph3d_x_label, graph3d_y_label, graph3d_z_label,
                 graph3d_azimuth, graph3d_elevation,
-                line_width=cached['line_width'], show_grid=cached['show_grid'],
-                fig_width=cached['fig_width'] + 2, fig_height=cached['fig_height'] + 1,
+                line_width=cached['line_width'], show_grid=False,
+                fig_width=cached['fig_width'] + 2, fig_height=cached['fig_height'] + 1.5,
                 title="3D Line Plot - Original Intensity"
             )
             st.pyplot(fig_line_orig)
-            buf = BytesIO()
-            fig_line_orig.savefig(buf, format='png', dpi=600, bbox_inches='tight')
-            buf.seek(0)
-            b64 = base64.b64encode(buf.getvalue()).decode()
-            st.markdown(f"""
-            <div style="text-align: center; margin-top: 0.5rem; margin-bottom: 1.5rem;">
-                <a href="data:image/png;base64,{b64}" download="3d_line_original_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png">
-                    <button style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
-                                   color: white; border: none; border-radius: 8px; 
-                                   padding: 0.4rem 1rem; cursor: pointer; font-size: 0.9rem;">
-                        📥 Download Line Plot (Original) (PNG, 600 dpi)
-                    </button>
-                </a>
-            </div>
-            """, unsafe_allow_html=True)
+            _download_3d_buttons(fig_line_orig, "3d_line_original")
             plt.close(fig_line_orig)
 
-            st.markdown("#### 3D Line Plot (Normalized Intensity)")
+            st.markdown("#### 6. 3D Line Plot (Normalized Intensity)")
             fig_line_norm = create_3d_line_plot(
                 x_grid, y_values, spectra_norm_matrix, colors,
                 graph3d_x_label, graph3d_y_label, f"Normalized {graph3d_z_label}",
                 graph3d_azimuth, graph3d_elevation,
-                line_width=cached['line_width'], show_grid=cached['show_grid'],
-                fig_width=cached['fig_width'] + 2, fig_height=cached['fig_height'] + 1,
+                line_width=cached['line_width'], show_grid=False,
+                fig_width=cached['fig_width'] + 2, fig_height=cached['fig_height'] + 1.5,
                 title="3D Line Plot - Normalized Intensity"
             )
             st.pyplot(fig_line_norm)
-            buf = BytesIO()
-            fig_line_norm.savefig(buf, format='png', dpi=600, bbox_inches='tight')
-            buf.seek(0)
-            b64 = base64.b64encode(buf.getvalue()).decode()
-            st.markdown(f"""
-            <div style="text-align: center; margin-top: 0.5rem; margin-bottom: 1.5rem;">
-                <a href="data:image/png;base64,{b64}" download="3d_line_normalized_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png">
-                    <button style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
-                                   color: white; border: none; border-radius: 8px; 
-                                   padding: 0.4rem 1rem; cursor: pointer; font-size: 0.9rem;">
-                        📥 Download Line Plot (Normalized) (PNG, 600 dpi)
-                    </button>
-                </a>
-            </div>
-            """, unsafe_allow_html=True)
+            _download_3d_buttons(fig_line_norm, "3d_line_normalized")
             plt.close(fig_line_norm)
 
             st.markdown("---")
@@ -3725,8 +3944,8 @@ def render_3d_tab(cached, filtered_spectra, ordered_spectra):
                 'Spectrum': [name.replace('.txt', '') for name in ordered_spectra if name in st.session_state.graph3d_params],
                 graph3d_y_label: [st.session_state.graph3d_params[name] for name in ordered_spectra if name in st.session_state.graph3d_params]
             })
-            st.dataframe(param_3d_df, use_container_width=True)
-            st.caption(f"Viewing angle: Azimuth={graph3d_azimuth}°, Elevation={graph3d_elevation}° | Colormap: {heatmap_colormap}")
+            st.dataframe(param_3d_df, use_container_width=True, hide_index=True)
+            st.caption(f"Viewing angle: Azimuth={graph3d_azimuth}°, Elevation={graph3d_elevation}° | Colormap: {graph3d_colormap}")
         else:
             st.warning("⚠️ 3D graph data not available. Please click 'Create Graphs' above.")
 
@@ -5511,6 +5730,140 @@ def render_cumulative_area_tab(cached, filtered_spectra, ordered_spectra):
 
     st.markdown('</div>', unsafe_allow_html=True)
 
+# ============================ ML, PCA & MCR-ALS ============================
+
+@st.fragment
+def render_ml_insights_tab(cached, filtered_spectra, ordered_spectra):
+    st.markdown('<div class="scientific-card">', unsafe_allow_html=True)
+    st.subheader("🧠 ML, PCA & MCR-ALS Insights")
+    st.markdown("*Interactive PCA (Scores + Loadings), K-Means clustering, and MCR-ALS spectral unmixing*")
+
+    if len(ordered_spectra) < 3:
+        st.warning("⚠️ Please load at least 3 spectra to run PCA, Clustering, or MCR-ALS.")
+        st.markdown('</div>', unsafe_allow_html=True)
+        return
+
+    param_map = {name: float(i + 1) for i, name in enumerate(ordered_spectra)}
+    spectra_matrix, spectra_norm_matrix, x_grid, _ = prepare_heatmap_data(
+        filtered_spectra, ordered_spectra, param_map,
+        cached['norm_method'], cached['norm_range'], cached['x_ranges']
+    )
+    if spectra_matrix is None:
+        st.error("❌ Could not align spectra to a common X grid.")
+        st.markdown('</div>', unsafe_allow_html=True)
+        return
+
+    data_mode = st.radio("Data matrix", ["Normalized", "Raw"], horizontal=True, key="ml_data_mode")
+    X_mat = spectra_norm_matrix if data_mode == "Normalized" else spectra_matrix
+    labels = [n.replace('.txt', '') for n in ordered_spectra]
+
+    sub_tab = st.radio(
+        "Select analysis",
+        ["1. PCA (Scores & Loadings)", "2. K-Means Clustering", "3. MCR-ALS Unmixing"],
+        horizontal=True, key="ml_sub_tab"
+    )
+
+    # --- 1. PCA ---
+    if sub_tab.startswith("1."):
+        X_centered = X_mat - np.mean(X_mat, axis=0, keepdims=True)
+        u, s, vt = np.linalg.svd(X_centered, full_matrices=False)
+        explained = (s ** 2) / np.sum(s ** 2) * 100.0
+        scores = u * s
+        loadings = vt
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5), facecolor='white')
+        sc = ax1.scatter(scores[:, 0], scores[:, 1], c=np.arange(len(labels)), cmap='viridis', s=90, edgecolors='white', lw=1.2)
+        for i, lbl in enumerate(labels):
+            ax1.annotate(lbl, (scores[i, 0], scores[i, 1]), xytext=(5, 4), textcoords='offset points', fontsize=8)
+        ax1.set_xlabel(f"PC1 ({explained[0]:.1f}%)", fontweight='bold')
+        ax1.set_ylabel(f"PC2 ({explained[1]:.1f}%)", fontweight='bold')
+        ax1.set_title("PCA Scores", fontweight='bold')
+        ax1.grid(True, alpha=0.25, linestyle='--')
+
+        ax2.plot(x_grid, loadings[0], lw=1.3, color='#2980b9', label=f'PC1 ({explained[0]:.1f}%)')
+        ax2.plot(x_grid, loadings[1], lw=1.3, color='#c0392b', label=f'PC2 ({explained[1]:.1f}%)')
+        ax2.axhline(0, color='#2c3e50', linestyle='--', lw=0.8)
+        ax2.set_xlabel(cached['x_label'], fontweight='bold')
+        ax2.set_ylabel("Loading weight", fontweight='bold')
+        ax2.set_title("PCA Loadings (Key Peaks)", fontweight='bold')
+        ax2.legend(fontsize=9)
+        ax2.grid(True, alpha=0.25, linestyle='--')
+        plt.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+
+    # --- 2. K-MEANS ---
+    elif sub_tab.startswith("2."):
+        k = st.slider("Number of clusters (K)", 2, min(8, len(labels) - 1), min(3, len(labels) - 1), key="ml_kmeans_k")
+        try:
+            from sklearn.cluster import KMeans
+            km = KMeans(n_clusters=k, n_init=10, random_state=42)
+            c_idx = km.fit_predict(X_mat)
+        except ImportError:
+            st.error("Install scikit-learn (`pip install scikit-learn`) for K-Means clustering.")
+            st.markdown('</div>', unsafe_allow_html=True)
+            return
+
+        fig, ax = plt.subplots(figsize=(11, 5), facecolor='white')
+        cmap = plt.get_cmap('tab10')
+        for cid in range(k):
+            mask = c_idx == cid
+            mean_s = np.mean(X_mat[mask], axis=0)
+            std_s = np.std(X_mat[mask], axis=0)
+            col = cmap(cid % 10)
+            ax.plot(x_grid, mean_s, lw=1.6, color=col, label=f"Cluster {cid+1} (n={int(np.sum(mask))})")
+            ax.fill_between(x_grid, mean_s - std_s, mean_s + std_s, color=col, alpha=0.18)
+        ax.set_xlabel(cached['x_label'], fontweight='bold')
+        ax.set_ylabel(cached['y_label'], fontweight='bold')
+        ax.set_title("Cluster Mean Spectra ± SD", fontweight='bold')
+        ax.legend(fontsize=9)
+        ax.grid(True, alpha=0.25, linestyle='--')
+        plt.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+
+        st.dataframe(pd.DataFrame({'Spectrum': labels, 'Cluster': c_idx + 1}), use_container_width=True, hide_index=True)
+
+    # --- 3. MCR-ALS ---
+    else:
+        n_comp = st.slider("Number of pure components", 2, min(6, len(labels) - 1), 2, key="ml_mcr_n")
+        n_iter = st.slider("Max ALS iterations", 10, 150, 50, 10, key="ml_mcr_iter")
+        D = np.maximum(X_mat, 0.0)
+        # Инициализация через SVD + неотрицательность
+        u, s, vt = np.linalg.svd(D, full_matrices=False)
+        C = np.maximum(u[:, :n_comp] * np.sqrt(s[:n_comp]), 1e-6)
+        S = np.maximum(vt[:n_comp, :], 1e-6)
+        for _ in range(n_iter):
+            # Обновление S при фиксированном C
+            S = np.maximum(np.linalg.lstsq(C, D, rcond=None)[0], 0.0)
+            # Нормировка спектров компонентов
+            s_norm = np.max(S, axis=1, keepdims=True) + 1e-12
+            S = S / s_norm
+            # Обновление C при фиксированном S
+            C = np.maximum(np.linalg.lstsq(S.T, D.T, rcond=None)[0].T, 0.0)
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5), facecolor='white')
+        cmap = plt.get_cmap('tab10')
+        for i in range(n_comp):
+            ax1.plot(x_grid, S[i], lw=1.6, color=cmap(i % 10), label=f"Comp {i+1}")
+            ax2.plot(np.arange(1, len(labels) + 1), C[:, i], marker='o', lw=1.6, color=cmap(i % 10), label=f"Comp {i+1}")
+        ax1.set_xlabel(cached['x_label'], fontweight='bold')
+        ax1.set_ylabel("Pure Component Intensity", fontweight='bold')
+        ax1.set_title("MCR-ALS Resolved Spectra (S)", fontweight='bold')
+        ax1.legend(fontsize=9)
+        ax1.grid(True, alpha=0.25, linestyle='--')
+
+        ax2.set_xlabel("Spectrum Index", fontweight='bold')
+        ax2.set_ylabel("Relative Concentration", fontweight='bold')
+        ax2.set_title("Concentration Profiles (C)", fontweight='bold')
+        ax2.legend(fontsize=9)
+        ax2.grid(True, alpha=0.25, linestyle='--')
+        plt.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+
+    st.markdown('</div>', unsafe_allow_html=True)
+
 
 # ============================ MAIN ============================
 
@@ -5697,11 +6050,12 @@ def main():
                             value=st.session_state.preprocessing_params.get('denoise_enabled', False),
                             key="pp_denoise_enabled"
                         )
+                        denoise_options = ['SavGol', 'Gaussian', 'Whittaker', 'Kernel', 'Wavelet (WSD)', 'Kalman']
+                        cur_den = st.session_state.preprocessing_params.get('denoise_method', 'SavGol')
                         denoise_method = st.selectbox(
                             "Denoise method",
-                            options=['SavGol', 'Gaussian', 'Whittaker', 'Kernel'],
-                            index=['SavGol', 'Gaussian', 'Whittaker', 'Kernel'].index(
-                                st.session_state.preprocessing_params.get('denoise_method', 'SavGol')),
+                            options=denoise_options,
+                            index=denoise_options.index(cur_den) if cur_den in denoise_options else 0,
                             key="pp_denoise_method"
                         )
                         if denoise_method == 'SavGol':
@@ -5778,6 +6132,15 @@ def main():
                             index=baseline_methods.index(st.session_state.preprocessing_params.get('baseline_method', 'asPLS')),
                             key="pp_baseline_method"
                         )
+                        if st.button("🤖 Auto-estimate λ (airPLS/arPLS)", use_container_width=True, key="pp_auto_bl_btn"):
+                            first_name = ordered_spectra[0]
+                            y_sample = spectra_data[first_name]['data']['y'].values
+                            est = auto_estimate_airpls_params(y_sample)
+                            st.session_state.preprocessing_params['baseline_lam'] = est['lam']
+                            st.session_state.preprocessing_params['baseline_max_iter'] = est['max_iter']
+                            st.session_state.preprocessing_params['baseline_diff_order'] = est['diff_order']
+                            st.session_state.preprocessing_params['baseline_tol'] = est['tol']
+                            st.success(f"Estimated λ = {est['lam']:.2e}")
                         preset_options = ['Raman', 'Fluorescence', 'Polynomial', 'Aggressive']
                         preset = st.selectbox(
                             "Preset",
@@ -6198,7 +6561,8 @@ def main():
             "Spectral Markers",
             "3D Graphs",
             "Heatmaps",
-            "Publication Maps & 2D-COS"
+            "Publication Maps & 2D-COS",
+            "ML, PCA & MCR-ALS"
         ]
 
         current_tab = st.session_state.active_tab
@@ -6240,6 +6604,9 @@ def main():
             render_heatmap_tab(cached, filtered_spectra, ordered_spectra)
         elif selected_tab == "Publication Maps & 2D-COS":
             render_advanced_maps_tab(cached, filtered_spectra, ordered_spectra)
+        elif selected_tab == "ML, PCA & MCR-ALS":
+            render_ml_insights_tab(cached, filtered_spectra, ordered_spectra)
+
 
 
         st.markdown("---")
