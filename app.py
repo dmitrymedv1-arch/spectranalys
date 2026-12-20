@@ -4915,6 +4915,603 @@ def render_advanced_maps_tab(cached, filtered_spectra, ordered_spectra):
 
     st.markdown('</div>', unsafe_allow_html=True)
 
+# ============================ CUMULATIVE AREA ANALYSIS ============================
+
+def _trapz_area(y_arr, x_arr):
+    if len(x_arr) < 2:
+        return 0.0
+    return float(np.sum(0.5 * (y_arr[:-1] + y_arr[1:]) * np.diff(x_arr)))
+
+
+def _cumtrapz_area(y_arr, x_arr):
+    if len(x_arr) < 2:
+        return np.zeros_like(x_arr, dtype=float)
+    seg = 0.5 * (y_arr[:-1] + y_arr[1:]) * np.diff(x_arr)
+    return np.concatenate([[0.0], np.cumsum(seg)])
+
+
+def compute_cumulative_area_analysis(x, y, baseline_mode='Auto: asPLS', baseline_lam=1e5,
+                                     prominence_pct=3.0, min_distance=5, existing_baseline=None):
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    order = np.argsort(x)
+    x = x[order]
+    y = y[order]
+
+    # 1. Определение базовой линии и корректированного сигнала
+    if baseline_mode == 'Use preprocessed (no extra baseline)':
+        if existing_baseline is not None and len(existing_baseline) == len(y):
+            b_arr = np.asarray(existing_baseline, dtype=float)[order]
+            y_display = y + b_arr
+            baseline = b_arr
+            y_corr = np.maximum(y, 0.0)
+        else:
+            y_display = y.copy()
+            baseline = np.zeros_like(y)
+            y_corr = np.maximum(y, 0.0)
+    elif baseline_mode == 'Linear endpoints':
+        y_display = y.copy()
+        baseline = np.interp(x, [x[0], x[-1]], [y[0], y[-1]])
+        y_corr = np.maximum(y - baseline, 0.0)
+    else:
+        method_map = {
+            'Auto: asPLS': 'asPLS',
+            'Auto: arPLS': 'arPLS',
+            'Auto: airPLS': 'airPLS',
+            'Auto: IModPoly': 'IModPoly',
+        }
+        m_name = method_map.get(baseline_mode, 'asPLS')
+        y_display = y.copy()
+        _, baseline = baseline_correct_spectrum(
+            x, y, {'baseline_method': m_name, 'baseline_lam': baseline_lam, 'baseline_poly_order': 3}
+        )
+        y_corr = np.maximum(y - baseline, 0.0)
+
+    # 2. Непрерывная кумулятивная площадь вдоль оси X
+    cum_area_x = _cumtrapz_area(y_corr, x)
+    total_area = float(cum_area_x[-1]) if len(cum_area_x) > 0 else 0.0
+    if total_area > 0:
+        cum_frac_x = cum_area_x / total_area
+    else:
+        cum_frac_x = np.zeros_like(cum_area_x)
+
+    x_span = float(x[-1] - x[0]) if len(x) > 1 else 1.0
+    x_norm = (x - x[0]) / x_span if x_span > 0 else np.zeros_like(x)
+    auc_x = _trapz_area(cum_frac_x, x_norm) if total_area > 0 else 0.0
+
+    # 3. Разбиение спектра на моды (пики) для режима Парето
+    max_y = float(np.max(y_corr)) if len(y_corr) > 0 else 0.0
+    prom = max_y * (float(prominence_pct) / 100.0) if max_y > 0 else 1e-9
+    peaks, _ = find_peaks(y_corr, prominence=prom, distance=int(min_distance))
+
+    modes = []
+    point_color_val_pareto = np.ones_like(x, dtype=float)
+
+    if len(peaks) > 0 and total_area > 0:
+        # Границы между соседними пиками — локальные минимумы между ними
+        boundaries = [0]
+        for i in range(len(peaks) - 1):
+            p1, p2 = peaks[i], peaks[i + 1]
+            valley_rel = int(np.argmin(y_corr[p1:p2 + 1]))
+            boundaries.append(p1 + valley_rel)
+        boundaries.append(len(x) - 1)
+
+        raw_modes = []
+        for idx_p, p_idx in enumerate(peaks):
+            l_i = boundaries[idx_p]
+            r_i = boundaries[idx_p + 1]
+            area_i = _trapz_area(y_corr[l_i:r_i + 1], x[l_i:r_i + 1])
+            raw_modes.append({
+                'peak_idx': int(p_idx),
+                'left_idx': int(l_i),
+                'right_idx': int(r_i),
+                'position': float(x[p_idx]),
+                'x_left': float(x[l_i]),
+                'x_right': float(x[r_i]),
+                'height': float(y_corr[p_idx]),
+                'area': float(area_i),
+                'fraction': float(area_i / total_area),
+            })
+
+        # Сортировка по убыванию площади (Парето)
+        raw_modes.sort(key=lambda m: m['area'], reverse=True)
+        cum_a = 0.0
+        for rank, m in enumerate(raw_modes, start=1):
+            prev_frac = cum_a / total_area
+            cum_a += m['area']
+            curr_frac = cum_a / total_area
+            m['rank'] = rank
+            m['cum_area'] = cum_a
+            m['cum_fraction'] = curr_frac
+            modes.append(m)
+
+            # Плавное значение цвета для сегмента: переход от prev_frac к curr_frac
+            l_i, r_i = m['left_idx'], m['right_idx']
+            seg_len = r_i - l_i + 1
+            if seg_len > 1:
+                point_color_val_pareto[l_i:r_i + 1] = np.linspace(prev_frac, curr_frac, seg_len)
+            else:
+                point_color_val_pareto[l_i] = curr_frac
+
+        pareto_x = np.linspace(0.0, 1.0, len(modes) + 1)
+        pareto_y = np.array([0.0] + [m['cum_fraction'] for m in modes], dtype=float)
+        pareto_abs = np.array([0.0] + [m['cum_area'] for m in modes], dtype=float)
+        auc_pareto = _trapz_area(pareto_y, pareto_x)
+    else:
+        pareto_x = np.array([0.0, 1.0])
+        pareto_y = np.array([0.0, 1.0 if total_area > 0 else 0.0])
+        pareto_abs = np.array([0.0, total_area])
+        auc_pareto = 0.5 if total_area > 0 else 0.0
+        point_color_val_pareto = cum_frac_x.copy()
+
+    return {
+        'x': x,
+        'y_display': y_display,
+        'baseline': baseline,
+        'y_corr': y_corr,
+        'total_area': total_area,
+        'cum_area_x': cum_area_x,
+        'cum_frac_x': cum_frac_x,
+        'auc_x': auc_x,
+        'modes': modes,
+        'pareto_x': pareto_x,
+        'pareto_y': pareto_y,
+        'pareto_abs': pareto_abs,
+        'auc_pareto': auc_pareto,
+        'point_color_val_pareto': point_color_val_pareto,
+    }
+
+
+def create_cumulative_area_plot(res, name, x_label, y_label,
+                                mode='Pareto (by peak rank)',
+                                cmap_name='RdYlGn_r', fill_alpha=0.55,
+                                show_peak_labels=True, top_n_labels=8,
+                                inset_loc='Upper right',
+                                fig_width=10, fig_height=6,
+                                line_width=1.4, show_grid=True):
+    x = res['x']
+    y_disp = res['y_display']
+    base = res['baseline']
+    y_upper = np.maximum(y_disp, base)
+
+    is_pareto = mode.startswith('Pareto')
+    color_vals = res['point_color_val_pareto'] if is_pareto else res['cum_frac_x']
+
+    fig, ax = plt.subplots(figsize=(fig_width, fig_height), facecolor='white')
+    cmap = plt.get_cmap(cmap_name)
+    norm = plt.Normalize(vmin=0.0, vmax=1.0)
+
+    # Полупрозрачная градиентная заливка между спектром и базовой линией
+    verts = []
+    facecolors = []
+    for i in range(len(x) - 1):
+        verts.append([
+            (x[i], base[i]),
+            (x[i], y_upper[i]),
+            (x[i + 1], y_upper[i + 1]),
+            (x[i + 1], base[i + 1]),
+        ])
+        c_mid = 0.5 * (color_vals[i] + color_vals[i + 1])
+        facecolors.append(cmap(norm(c_mid)))
+
+    if verts:
+        pc = PolyCollection(verts, facecolors=facecolors, edgecolors='none', alpha=fill_alpha, zorder=2)
+        ax.add_collection(pc)
+
+    # Базовая линия и сам спектр
+    ax.plot(x, base, color='#7f8c8d', linestyle='--', linewidth=1.1, label='Baseline', zorder=3)
+    ax.plot(x, y_disp, color='#1a252f', linewidth=line_width, label=name, zorder=4)
+
+    # Подписи ведущих мод
+    if show_peak_labels and res['modes']:
+        y_span = float(np.max(y_disp) - np.min(base)) if len(y_disp) > 0 else 1.0
+        for m in res['modes'][:int(top_n_labels)]:
+            p_idx = m['peak_idx']
+            px = x[p_idx]
+            py = y_disp[p_idx]
+            ax.scatter([px], [py], color='#1a252f', s=18, zorder=5)
+            ax.annotate(
+                f"{px:.0f}\n({m['fraction'] * 100:.1f}%)",
+                xy=(px, py),
+                xytext=(0, 6),
+                textcoords='offset points',
+                ha='center', va='bottom',
+                fontsize=7.5, fontweight='bold', color='#1a252f',
+                zorder=6
+            )
+        ax.set_ylim(float(np.min(base)) - y_span * 0.05, float(np.max(y_disp)) + y_span * 0.18)
+
+    ax.set_xlim(float(x[0]), float(x[-1]))
+    ax.set_xlabel(x_label, fontsize=11, fontweight='bold')
+    ax.set_ylabel(y_label, fontsize=11, fontweight='bold')
+    ax.set_title(f"Cumulative Area Analysis: {name}", fontsize=12, fontweight='bold', pad=10)
+    ax.tick_params(direction='in', length=5, width=1.0)
+    ax.grid(show_grid, alpha=0.25, linestyle='--')
+
+    # Colorbar справа
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, pad=0.02, aspect=28)
+    cbar_lbl = "Cumulative Area Share (Pareto)" if is_pareto else "Cumulative Area Share (along X)"
+    cbar.set_label(cbar_lbl, fontsize=9, fontweight='bold')
+    cbar.ax.tick_params(labelsize=8, direction='in')
+
+    # Врезка (Inset) с кумулятивной кривой
+    bounds_map = {
+        'Upper right': [0.56, 0.50, 0.39, 0.43],
+        'Upper left': [0.09, 0.50, 0.39, 0.43],
+        'Lower right': [0.56, 0.10, 0.39, 0.43],
+        'Lower left': [0.09, 0.10, 0.39, 0.43],
+    }
+    axins = ax.inset_axes(bounds_map.get(inset_loc, [0.56, 0.50, 0.39, 0.43]))
+    axins.set_facecolor('white')
+    axins.patch.set_alpha(0.94)
+
+    if is_pareto:
+        ix = np.arange(len(res['pareto_y']))
+        iy = res['pareto_y']
+        axins.plot(ix, iy, color='#2c3e50', lw=1.6, marker='o', markersize=3.2, zorder=4)
+        axins.fill_between(ix, 0, iy, color=cmap(0.25), alpha=0.25, zorder=2)
+        axins.set_xlabel("Peak Rank (by area)", fontsize=8, fontweight='bold')
+        axins.set_ylabel("Cum. Share", fontsize=8, fontweight='bold')
+        axins.set_xlim(0, max(1, len(ix) - 1))
+        axins.set_ylim(0, 1.05)
+        auc_txt = f"AUC = {res['auc_pareto']:.3f}\nTotal = {res['total_area']:.2e}"
+    else:
+        ix = res['x']
+        iy = res['cum_frac_x']
+        axins.plot(ix, iy, color='#2c3e50', lw=1.6, zorder=4)
+        axins.fill_between(ix, 0, iy, color=cmap(0.25), alpha=0.25, zorder=2)
+        axins.set_xlabel(x_label, fontsize=7.5, fontweight='bold')
+        axins.set_ylabel("Cum. Share", fontsize=8, fontweight='bold')
+        axins.set_xlim(float(ix[0]), float(ix[-1]))
+        axins.set_ylim(0, 1.05)
+        auc_txt = f"AUC = {res['auc_x']:.3f}\nTotal = {res['total_area']:.2e}"
+
+    axins.axhline(0.8, color='#e74c3c', linestyle=':', lw=0.9, alpha=0.75)
+    axins.text(
+        0.96, 0.08, auc_txt,
+        transform=axins.transAxes, ha='right', va='bottom',
+        fontsize=7.5, fontweight='bold', color='#1a252f',
+        bbox=dict(boxstyle='round,pad=0.25', facecolor='white', edgecolor='#7f8c8d', alpha=0.9)
+    )
+    axins.tick_params(direction='in', labelsize=7, length=3)
+    axins.grid(True, alpha=0.25, linestyle='--')
+    for sp in axins.spines.values():
+        sp.set_edgecolor('#2c3e50')
+        sp.set_linewidth(0.9)
+
+    plt.tight_layout()
+    return fig
+
+
+@st.fragment
+def render_cumulative_area_tab(cached, filtered_spectra, ordered_spectra):
+    st.markdown('<div class="scientific-card">', unsafe_allow_html=True)
+    st.subheader("📈 Cumulative Area Analysis")
+    st.markdown("*Evaluate absolute and normalized (0–1) cumulative peak area with baseline subtraction and track mode shares across a series*")
+
+    if not ordered_spectra or not filtered_spectra:
+        st.warning("⚠️ No spectra loaded. Please upload spectra in the sidebar.")
+        st.markdown('</div>', unsafe_allow_html=True)
+        return
+
+    # --- 1. Выбор спектра и режима ---
+    c1, c2 = st.columns(2)
+    with c1:
+        spec_name = st.selectbox(
+            "Select spectrum for detailed plot",
+            options=ordered_spectra,
+            format_func=lambda x: x.replace('.txt', ''),
+            key="cum_area_spec_select"
+        )
+    with c2:
+        cum_mode = st.radio(
+            "Cumulative curve mode (inset & color mapping)",
+            options=["Pareto (by peak rank)", "Continuous (along X-axis)"],
+            horizontal=True,
+            key="cum_area_mode"
+        )
+
+    # --- 2. Настройки базовой линии и поиска пиков ---
+    st.markdown("#### ⚙️ Baseline & Peak Segmentation Settings")
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        baseline_mode = st.selectbox(
+            "Baseline method",
+            options=[
+                "Auto: asPLS",
+                "Auto: arPLS",
+                "Auto: airPLS",
+                "Auto: IModPoly",
+                "Linear endpoints",
+                "Use preprocessed (no extra baseline)",
+            ],
+            index=0,
+            key="cum_area_bl_mode"
+        )
+    with c2:
+        baseline_lam = st.number_input(
+            "Baseline smoothness (λ)",
+            min_value=1e2, max_value=1e10, value=1e5, step=1e4,
+            format="%.1e", key="cum_area_bl_lam"
+        )
+    with c3:
+        prom_pct = st.slider(
+            "Peak prominence (% of max)",
+            min_value=0.5, max_value=30.0, value=3.0, step=0.5,
+            key="cum_area_prom_pct"
+        )
+    with c4:
+        min_dist = st.slider(
+            "Min peak distance (pts)",
+            min_value=2, max_value=50, value=8, step=1,
+            key="cum_area_min_dist"
+        )
+
+    # --- 3. Настройки оформления ---
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        cmap_name = st.selectbox(
+            "Gradient colormap",
+            options=['RdYlGn_r', 'Spectral_r', 'viridis', 'plasma', 'coolwarm', 'turbo'],
+            index=0, key="cum_area_cmap"
+        )
+    with c2:
+        fill_alpha = st.slider("Fill transparency", 0.15, 0.90, 0.55, 0.05, key="cum_area_alpha")
+    with c3:
+        inset_loc = st.selectbox(
+            "Inset position",
+            options=['Upper right', 'Upper left', 'Lower right', 'Lower left'],
+            index=0, key="cum_area_inset_loc"
+        )
+    with c4:
+        top_n_labels = st.slider("Top peak labels", 0, 15, 6, 1, key="cum_area_top_n")
+
+    # Вспомогательная функция обрезки по X-диапазону из сайдбара
+    x_ranges = cached.get('x_ranges')
+    def _get_xy(s_name):
+        sp = filtered_spectra[s_name]
+        xv = sp['data']['x'].values
+        yv = sp['data']['y'].values
+        bl_rem = sp.get('baseline_removed', None)
+        if x_ranges and len(x_ranges) > 0:
+            x_min_r = min(s for s, _ in x_ranges)
+            x_max_r = max(e for _, e in x_ranges)
+            m = (xv >= x_min_r) & (xv <= x_max_r)
+            if np.any(m):
+                xv = xv[m]
+                yv = yv[m]
+                if bl_rem is not None and len(bl_rem) == len(m):
+                    bl_rem = bl_rem[m]
+        return xv, yv, bl_rem
+
+    x_sel, y_sel, bl_sel = _get_xy(spec_name)
+    res = compute_cumulative_area_analysis(
+        x_sel, y_sel,
+        baseline_mode=baseline_mode,
+        baseline_lam=baseline_lam,
+        prominence_pct=prom_pct,
+        min_distance=min_dist,
+        existing_baseline=bl_sel
+    )
+
+    # Метрики
+    m1, m2, m3, m4 = st.columns(4)
+    with m1:
+        st.metric("Total Area (abs.)", f"{res['total_area']:.3e}")
+    with m2:
+        st.metric("Modes Detected", len(res['modes']))
+    with m3:
+        top1_share = res['modes'][0]['fraction'] * 100.0 if res['modes'] else 0.0
+        st.metric("Top-1 Mode Share", f"{top1_share:.1f}%")
+    with m4:
+        auc_val = res['auc_pareto'] if cum_mode.startswith("Pareto") else res['auc_x']
+        st.metric("Cumulative AUC", f"{auc_val:.4f}")
+
+    # График для выбранного спектра
+    fig_cum = create_cumulative_area_plot(
+        res, spec_name.replace('.txt', ''),
+        cached['x_label'], cached['y_label'],
+        mode=cum_mode,
+        cmap_name=cmap_name,
+        fill_alpha=fill_alpha,
+        show_peak_labels=(top_n_labels > 0),
+        top_n_labels=top_n_labels,
+        inset_loc=inset_loc,
+        fig_width=max(cached['fig_width'], 9),
+        fig_height=max(cached['fig_height'] * 1.4, 5.5),
+        line_width=cached['line_width'],
+        show_grid=cached['show_grid']
+    )
+    st.pyplot(fig_cum)
+
+    col_dl1, col_dl2 = st.columns(2)
+    with col_dl1:
+        buf_png = BytesIO()
+        fig_cum.savefig(buf_png, format='png', dpi=600, bbox_inches='tight')
+        st.download_button(
+            "📥 Download Plot (PNG, 600 dpi)",
+            data=buf_png.getvalue(),
+            file_name=f"cumulative_area_{spec_name.replace('.txt', '')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png",
+            mime="image/png", use_container_width=True, key="dl_cum_png"
+        )
+    with col_dl2:
+        buf_svg = BytesIO()
+        fig_cum.savefig(buf_svg, format='svg', bbox_inches='tight')
+        st.download_button(
+            "📥 Download Vector (SVG)",
+            data=buf_svg.getvalue(),
+            file_name=f"cumulative_area_{spec_name.replace('.txt', '')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.svg",
+            mime="image/svg+xml", use_container_width=True, key="dl_cum_svg"
+        )
+    plt.close(fig_cum)
+
+    # Таблица мод
+    if res['modes']:
+        st.markdown("#### 📋 Mode Area Breakdown")
+        df_modes = pd.DataFrame([{
+            'Rank': m['rank'],
+            'Peak Position': round(m['position'], 2),
+            'Range': f"{m['x_left']:.1f} – {m['x_right']:.1f}",
+            'Area (abs.)': m['area'],
+            'Share (%)': round(m['fraction'] * 100.0, 2),
+            'Cum. Area (abs.)': m['cum_area'],
+            'Cum. Share (0–1)': round(m['cum_fraction'], 4),
+        } for m in res['modes']])
+        st.dataframe(df_modes, use_container_width=True, hide_index=True)
+        st.download_button(
+            "📥 Download Mode Table (CSV)",
+            data=df_modes.to_csv(index=False),
+            file_name=f"mode_shares_{spec_name.replace('.txt', '')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            mime="text/csv", key="dl_cum_modes_csv"
+        )
+
+    # --- 4. Анализ серии спектров (если загружено > 1 спектра) ---
+    if len(ordered_spectra) > 1:
+        st.markdown("---")
+        st.markdown("### 📊 Series Dependence on Spectrum Parameter")
+        st.markdown("*Track how total area, cumulative AUC, and individual mode shares evolve across the series*")
+
+        col_s1, col_s2, col_s3 = st.columns(3)
+        with col_s1:
+            param_label = st.text_input(
+                "Parameter axis label",
+                value=st.session_state.get('heatmap_y_label', 'Temperature (°C)'),
+                key="cum_series_param_label"
+            )
+        with col_s2:
+            auto_extract = st.checkbox(
+                "Extract parameter from filenames",
+                value=True, key="cum_series_auto_extract"
+            )
+        with col_s3:
+            n_track_modes = st.slider(
+                "Top modes to track",
+                min_value=1, max_value=6, value=3, step=1,
+                key="cum_series_n_modes"
+            )
+
+        # Опорные положения мод берем из выбранного спектра
+        ref_modes = res['modes'][:n_track_modes]
+        tol_x = st.number_input(
+            "Peak matching tolerance (± X units)",
+            min_value=1.0, max_value=100.0, value=15.0, step=1.0,
+            key="cum_series_tol_x"
+        )
+
+        # Параметры для каждого спектра
+        series_params = {}
+        with st.expander("Assign / edit parameter values for series", expanded=False):
+            for idx, s_name in enumerate(ordered_spectra):
+                default_val = extract_number_from_filename(s_name) if auto_extract else None
+                if default_val is None:
+                    default_val = st.session_state.get('heatmap_params', {}).get(s_name, float(idx + 1))
+                series_params[s_name] = st.number_input(
+                    f"{s_name.replace('.txt', '')}",
+                    value=float(default_val), step=0.1, format="%.2f",
+                    key=f"cum_param_{s_name}"
+                )
+
+        # Расчет для всей серии
+        series_rows = []
+        for s_name in ordered_spectra:
+            xs, ys, bls = _get_xy(s_name)
+            r_s = compute_cumulative_area_analysis(
+                xs, ys,
+                baseline_mode=baseline_mode,
+                baseline_lam=baseline_lam,
+                prominence_pct=prom_pct,
+                min_distance=min_dist,
+                existing_baseline=bls
+            )
+            row = {
+                'Spectrum': s_name.replace('.txt', ''),
+                'Parameter': series_params[s_name],
+                'Total_Area': r_s['total_area'],
+                'AUC_Pareto': r_s['auc_pareto'],
+                'AUC_X': r_s['auc_x'],
+            }
+            # Сопоставление долей опорных мод
+            for rm in ref_modes:
+                ref_pos = rm['position']
+                col_name = f"Mode_{ref_pos:.0f}_share_%"
+                matched_share = 0.0
+                if r_s['modes']:
+                    candidates = [m for m in r_s['modes'] if abs(m['position'] - ref_pos) <= tol_x]
+                    if candidates:
+                        best_m = max(candidates, key=lambda m: m['area'])
+                        matched_share = best_m['fraction'] * 100.0
+                row[col_name] = matched_share
+            series_rows.append(row)
+
+        df_series = pd.DataFrame(series_rows).sort_values('Parameter').reset_index(drop=True)
+
+        fig_ser, axes_ser = plt.subplots(1, 3, figsize=(15, 4.5), facecolor='white')
+
+        # График 1: Полная площадь
+        axes_ser[0].plot(df_series['Parameter'], df_series['Total_Area'],
+                         marker='o', lw=1.8, color='#2980b9', markerfacecolor='white', markeredgewidth=1.5)
+        axes_ser[0].set_xlabel(param_label, fontsize=10, fontweight='bold')
+        axes_ser[0].set_ylabel("Total Area (a.u.)", fontsize=10, fontweight='bold')
+        axes_ser[0].set_title("Total Integrated Area", fontsize=11, fontweight='bold')
+        axes_ser[0].tick_params(direction='in', length=4)
+        axes_ser[0].grid(True, alpha=0.25, linestyle='--')
+
+        # График 2: AUC (Парето и X)
+        axes_ser[1].plot(df_series['Parameter'], df_series['AUC_Pareto'],
+                         marker='s', lw=1.8, color='#c0392b', label='Pareto AUC')
+        axes_ser[1].plot(df_series['Parameter'], df_series['AUC_X'],
+                         marker='^', lw=1.5, linestyle='--', color='#27ae60', label='X-axis AUC')
+        axes_ser[1].set_xlabel(param_label, fontsize=10, fontweight='bold')
+        axes_ser[1].set_ylabel("Cumulative AUC (0–1)", fontsize=10, fontweight='bold')
+        axes_ser[1].set_title("Cumulative Area AUC", fontsize=11, fontweight='bold')
+        axes_ser[1].legend(fontsize=8.5, frameon=True)
+        axes_ser[1].tick_params(direction='in', length=4)
+        axes_ser[1].grid(True, alpha=0.25, linestyle='--')
+
+        # График 3: Доли ведущих мод (%)
+        mode_cols = [c for c in df_series.columns if c.startswith('Mode_')]
+        palette_ser = plt.get_cmap('tab10')
+        for idx_c, col_c in enumerate(mode_cols):
+            lbl_c = col_c.replace('Mode_', '').replace('_share_%', ' cm⁻¹')
+            axes_ser[2].plot(df_series['Parameter'], df_series[col_c],
+                             marker='o', lw=1.7, color=palette_ser(idx_c % 10), label=lbl_c)
+        axes_ser[2].set_xlabel(param_label, fontsize=10, fontweight='bold')
+        axes_ser[2].set_ylabel("Mode Area Share (%)", fontsize=10, fontweight='bold')
+        axes_ser[2].set_title("Top Mode Shares vs Parameter", fontsize=11, fontweight='bold')
+        if mode_cols:
+            axes_ser[2].legend(fontsize=8, frameon=True, title="Mode", title_fontsize=8)
+        axes_ser[2].tick_params(direction='in', length=4)
+        axes_ser[2].grid(True, alpha=0.25, linestyle='--')
+
+        plt.tight_layout()
+        st.pyplot(fig_ser)
+
+        c_sdl1, c_sdl2 = st.columns(2)
+        with c_sdl1:
+            buf_s = BytesIO()
+            fig_ser.savefig(buf_s, format='png', dpi=600, bbox_inches='tight')
+            st.download_button(
+                "📥 Download Series Plot (PNG, 600 dpi)",
+                data=buf_s.getvalue(),
+                file_name=f"cumulative_series_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png",
+                mime="image/png", use_container_width=True, key="dl_cum_series_png"
+            )
+        with c_sdl2:
+            st.download_button(
+                "📥 Download Series Data (CSV)",
+                data=df_series.to_csv(index=False),
+                file_name=f"cumulative_series_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+                mime="text/csv", use_container_width=True, key="dl_cum_series_csv"
+            )
+        plt.close(fig_ser)
+
+        st.dataframe(df_series, use_container_width=True, hide_index=True)
+
+    st.markdown('</div>', unsafe_allow_html=True)
+
+
 # ============================ MAIN ============================
 
 def main():
@@ -5595,6 +6192,7 @@ def main():
             "Derivative Spectroscopy",
             "Advanced Peak Analysis",
             "Voigt Fitting",
+            "Cumulative Area Analysis",
             "Parameter Correlation",
             "Compare Two Spectra",
             "Spectral Markers",
@@ -5628,6 +6226,8 @@ def main():
             render_peak_tab(cached, filtered_spectra)
         elif selected_tab == "Voigt Fitting":
             render_voigt_fit_tab(cached, filtered_spectra, ordered_spectra)
+        elif selected_tab == "Cumulative Area Analysis":
+            render_cumulative_area_tab(cached, filtered_spectra, ordered_spectra)
         elif selected_tab == "Parameter Correlation":
             render_correlation_tab(cached, filtered_spectra, ordered_spectra)
         elif selected_tab == "Compare Two Spectra":
@@ -5640,6 +6240,7 @@ def main():
             render_heatmap_tab(cached, filtered_spectra, ordered_spectra)
         elif selected_tab == "Publication Maps & 2D-COS":
             render_advanced_maps_tab(cached, filtered_spectra, ordered_spectra)
+
 
         st.markdown("---")
         st.markdown('<div class="scientific-card">', unsafe_allow_html=True)
