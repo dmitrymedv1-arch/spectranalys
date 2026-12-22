@@ -5864,6 +5864,572 @@ def render_ml_insights_tab(cached, filtered_spectra, ordered_spectra):
 
     st.markdown('</div>', unsafe_allow_html=True)
 
+# ============================ RAMAN VS PL (ANTI-STOKES & MULTI-LASER) ============================
+
+def _prepare_stokes_antistokes(x_s, y_s, x_as, y_as, zero_shift=0.0, notch_cutoff=50.0,
+                               x_max_limit=None, single_file_mode=False):
+    x_s = np.asarray(x_s, dtype=float)
+    y_s = np.asarray(y_s, dtype=float)
+
+    if single_file_mode:
+        x_adj = x_s + float(zero_shift)
+        mask_s = x_adj >= float(notch_cutoff)
+        mask_as = x_adj <= -float(notch_cutoff)
+        xs_out = x_adj[mask_s]
+        ys_out = y_s[mask_s]
+        xas_out = np.abs(x_adj[mask_as])
+        yas_out = y_s[mask_as]
+    else:
+        x_as = np.asarray(x_as, dtype=float)
+        y_as = np.asarray(y_as, dtype=float)
+        xs_adj = x_s + float(zero_shift)
+        # Если антистокс записан с отрицательными X, отражаем; если уже положительный — оставляем
+        if np.median(x_as) < 0:
+            xas_adj = np.abs(x_as + float(zero_shift))
+        else:
+            xas_adj = np.abs(x_as - float(zero_shift))
+        mask_s = xs_adj >= float(notch_cutoff)
+        mask_as = xas_adj >= float(notch_cutoff)
+        xs_out, ys_out = xs_adj[mask_s], y_s[mask_s]
+        xas_out, yas_out = xas_adj[mask_as], y_as[mask_as]
+
+    if x_max_limit is not None and x_max_limit > notch_cutoff:
+        ms = xs_out <= float(x_max_limit)
+        mas = xas_out <= float(x_max_limit)
+        xs_out, ys_out = xs_out[ms], ys_out[ms]
+        xas_out, yas_out = xas_out[mas], yas_out[mas]
+
+    # Сортировка по возрастанию |Raman shift|
+    if len(xs_out) > 0:
+        os_idx = np.argsort(xs_out)
+        xs_out, ys_out = xs_out[os_idx], ys_out[os_idx]
+    if len(xas_out) > 0:
+        oas_idx = np.argsort(xas_out)
+        xas_out, yas_out = xas_out[oas_idx], yas_out[oas_idx]
+
+    return xs_out, ys_out, xas_out, yas_out
+
+
+def boltzmann_compensate_antistokes(x_as, y_as, temp_k=300.0, laser_nm=532.0):
+    """Умножает антистокс на обратный фактор Больцмана для сопоставления со стоксом."""
+    x_as = np.asarray(x_as, dtype=float)
+    y_as = np.asarray(y_as, dtype=float)
+    hc_kb = 1.438776877  # cm * K
+    nu0 = 1e7 / max(float(laser_nm), 1.0)
+    t_safe = max(float(temp_k), 10.0)
+    exponent = np.clip((hc_kb * x_as) / t_safe, 0.0, 20.0)
+    freq_ratio = np.clip((nu0 - x_as) / np.maximum(nu0 + x_as, 1.0), 0.1, 10.0) ** 3
+    return y_as * freq_ratio * np.exp(exponent)
+
+
+def analyze_stokes_antistokes(x_s, y_s, x_as, y_as, prom_s_pct=5.0, prom_as_pct=4.0,
+                              tol_cm=8.0, laser_nm=532.0):
+    """
+    Классифицирует пики стокса на 'Confirmed Raman' и 'PL / Non-Raman',
+    строит больцмановский тренд в log10(I_AS) и оценивает локальную температуру T (K).
+    """
+    hc_kb = 1.438776877
+    nu0 = 1e7 / max(float(laser_nm), 1.0)
+
+    # Положительные значения для log10 антистокса
+    pos_as = y_as[y_as > 0]
+    floor_as = float(np.percentile(pos_as, 1)) if len(pos_as) > 0 else 1e-3
+    y_as_pos = np.maximum(y_as, max(floor_as * 0.1, 1e-6))
+    log_as = np.log10(y_as_pos)
+
+    # Линейный тренд (больцмановский спад) по нижней огибающей log10(I_AS)
+    boltz_trend_y = None
+    temp_from_slope = np.nan
+    if len(x_as) >= 10:
+        # Берём нижние 40% точек по скользящим окнам, чтобы пики не тянули прямую вверх
+        n_bins = min(12, max(4, len(x_as) // 15))
+        bins = np.array_split(np.arange(len(x_as)), n_bins)
+        bx, by = [], []
+        for b in bins:
+            if len(b) > 0:
+                q_idx = b[np.argmin(log_as[b])]
+                bx.append(x_as[q_idx])
+                by.append(log_as[q_idx])
+        if len(bx) >= 2:
+            slope, intercept = np.polyfit(bx, by, 1)
+            boltz_trend_y = 10.0 ** (slope * x_as + intercept)
+            if slope < -1e-6:
+                # slope = -hc / (kB * T * ln(10))
+                temp_from_slope = -hc_kb / (slope * np.log(10.0))
+
+    # Поиск пиков в антистоксе по детрендированному log10(I_AS)
+    if boltz_trend_y is not None:
+        log_as_detrend = log_as - np.log10(np.maximum(boltz_trend_y, 1e-12))
+    else:
+        log_as_detrend = log_as - np.min(log_as)
+
+    max_as_det = float(np.max(log_as_detrend)) if len(log_as_detrend) > 0 else 0.0
+    prom_as = max(max_as_det * (float(prom_as_pct) / 100.0), 1e-4)
+    as_peaks_idx, _ = find_peaks(log_as_detrend, prominence=prom_as, distance=5)
+    as_peak_pos = x_as[as_peaks_idx] if len(as_peaks_idx) > 0 else np.array([])
+
+    # Поиск пиков в стоксе
+    y_s_span = float(np.max(y_s) - np.min(y_s)) if len(y_s) > 0 else 0.0
+    prom_s = max(y_s_span * (float(prom_s_pct) / 100.0), 1e-6)
+    s_peaks_idx, _ = find_peaks(y_s, prominence=prom_s, distance=5)
+
+    as_max_x = float(np.max(x_as)) if len(x_as) > 0 else 0.0
+    rows = []
+    temps_peaks = []
+
+    for idx_s in s_peaks_idx:
+        pos_s = float(x_s[idx_s])
+        int_s = float(y_s[idx_s])
+        if pos_s > as_max_x + tol_cm:
+            classification = "Out of AS range"
+            matched_as_pos = np.nan
+            ratio_as_s = np.nan
+            t_est = np.nan
+        elif len(as_peak_pos) > 0:
+            diffs = np.abs(as_peak_pos - pos_s)
+            best_j = int(np.argmin(diffs))
+            if diffs[best_j] <= float(tol_cm):
+                classification = "Confirmed Raman"
+                matched_as_pos = float(as_peak_pos[best_j])
+                int_as = float(y_as[as_peaks_idx[best_j]])
+                ratio_as_s = int_as / int_s if int_s > 0 else np.nan
+                t_est = np.nan
+                if np.isfinite(ratio_as_s) and 0 < ratio_as_s < 1.0:
+                    freq_corr = ((nu0 + pos_s) / max(nu0 - pos_s, 1.0)) ** 3
+                    denom = np.log((1.0 / ratio_as_s) * freq_corr)
+                    if denom > 0:
+                        t_val = (hc_kb * pos_s) / denom
+                        if 50.0 <= t_val <= 2500.0:
+                            t_est = t_val
+                            temps_peaks.append(t_val)
+            else:
+                classification = "PL / Non-Raman"
+                matched_as_pos = np.nan
+                ratio_as_s = np.nan
+                t_est = np.nan
+        else:
+            classification = "PL / Non-Raman"
+            matched_as_pos = np.nan
+            ratio_as_s = np.nan
+            t_est = np.nan
+
+        rows.append({
+            'Stokes Pos (cm⁻¹)': round(pos_s, 1),
+            'Anti-Stokes Pos (cm⁻¹)': round(matched_as_pos, 1) if np.isfinite(matched_as_pos) else np.nan,
+            'Classification': classification,
+            'I_Stokes': int_s,
+            'I_AS / I_S': round(ratio_as_s, 4) if np.isfinite(ratio_as_s) else np.nan,
+            'T_est (K)': round(t_est, 1) if np.isfinite(t_est) else np.nan,
+        })
+
+    peaks_df = pd.DataFrame(rows)
+    temp_median = float(np.median(temps_peaks)) if temps_peaks else temp_from_slope
+    return {
+        'peaks_df': peaks_df,
+        'y_as_pos': y_as_pos,
+        'boltz_trend_y': boltz_trend_y,
+        'temp_from_slope': temp_from_slope,
+        'temp_est': temp_median,
+    }
+
+
+def create_dual_y_antistokes_plot(x_s, y_s, x_as, y_as_pos, boltz_trend_y, peaks_df,
+                                  name_s, name_as, x_label, show_trend=True,
+                                  show_labels=True, fig_width=10.5, fig_height=5.8,
+                                  line_width=1.4, show_grid=True):
+    """Журнальный график Dual-Y: Anti-Stokes (Log, слева) + Stokes (Linear, справа)."""
+    col_as = '#1f4e79'     # глубокий синий для антистокса
+    col_s = '#c0392b'      # научный карминовый для стокса
+    col_trend = '#7f8c8d'  # нейтральный серый для тренда Больцмана
+
+    fig, ax_as = plt.subplots(figsize=(fig_width, fig_height), facecolor='white')
+    ax_s = ax_as.twinx()
+
+    # 1. Антистокс (левая ось, логарифмическая)
+    l1, = ax_as.plot(x_as, y_as_pos, color=col_as, lw=line_width, label=f"Anti-Stokes: {name_as}", zorder=4)
+    lines = [l1]
+    if show_trend and boltz_trend_y is not None:
+        l_tr, = ax_as.plot(x_as, boltz_trend_y, color=col_trend, lw=1.1, linestyle='--',
+                           label="Boltzmann exponential trend", zorder=3)
+        lines.append(l_tr)
+
+    ax_as.set_yscale('log')
+    ax_as.set_xlabel(x_label, fontsize=11, fontweight='bold')
+    ax_as.set_ylabel("Anti-Stokes Intensity (a.u., log)", fontsize=10.5, fontweight='bold', color=col_as)
+    ax_as.tick_params(axis='y', colors=col_as, direction='in', which='both', length=5, width=1.0)
+    ax_as.tick_params(axis='x', direction='in', length=5, width=1.0)
+    ax_as.spines['left'].set_color(col_as)
+    ax_as.spines['left'].set_linewidth(1.3)
+    ax_as.grid(show_grid, alpha=0.22, linestyle='--', which='major')
+
+    # 2. Стокс (правая ось, линейная)
+    l2, = ax_s.plot(x_s, y_s, color=col_s, lw=line_width, label=f"Stokes: {name_s}", zorder=5)
+    ax_s.fill_between(x_s, float(np.min(y_s)), y_s, color=col_s, alpha=0.10, zorder=2)
+    lines.append(l2)
+
+    ax_s.set_ylabel("Stokes Intensity (a.u., linear)", fontsize=10.5, fontweight='bold', color=col_s)
+    ax_s.tick_params(axis='y', colors=col_s, direction='in', length=5, width=1.0)
+    ax_s.spines['right'].set_color(col_s)
+    ax_s.spines['right'].set_linewidth(1.3)
+
+    # 3. Маркировка Confirmed Raman и PL / Non-Raman
+    if peaks_df is not None and not peaks_df.empty:
+        y_s_max = float(np.max(y_s)) if len(y_s) > 0 else 1.0
+        y_s_min = float(np.min(y_s)) if len(y_s) > 0 else 0.0
+        ax_s.set_ylim(y_s_min - (y_s_max - y_s_min) * 0.05, y_s_max + (y_s_max - y_s_min) * 0.18)
+
+        pl_labeled = False
+        for _, row in peaks_df.iterrows():
+            pos = row['Stokes Pos (cm⁻¹)']
+            cls = row['Classification']
+            if cls == "Confirmed Raman":
+                ax_as.axvline(pos, color='#1e8449', linestyle=':', lw=1.0, alpha=0.75, zorder=1)
+                if show_labels:
+                    ax_s.text(pos, y_s_max + (y_s_max - y_s_min) * 0.04, f"{pos:.0f}",
+                              fontsize=7.8, fontweight='bold', color='#1e8449',
+                              ha='center', va='bottom', rotation=45)
+            elif cls == "PL / Non-Raman":
+                span_w = max((float(x_s[-1]) - float(x_s[0])) * 0.015, 8.0)
+                ax_as.axvspan(pos - span_w, pos + span_w, color='#f39c12', alpha=0.18,
+                              label="PL / Non-Raman" if not pl_labeled else None, zorder=1)
+                pl_labeled = True
+                if show_labels:
+                    ax_s.text(pos, y_s_max + (y_s_max - y_s_min) * 0.04, f"PL {pos:.0f}",
+                              fontsize=7.5, fontweight='bold', color='#b9770e',
+                              ha='center', va='bottom', rotation=45)
+
+    x_lo = min(float(x_s[0]), float(x_as[0]))
+    x_hi = max(float(x_s[-1]), float(x_as[-1]))
+    ax_as.set_xlim(x_lo, x_hi)
+
+    # Объединенная легенда
+    lbls = [l.get_label() for l in lines]
+    ax_s.legend(lines, lbls, loc='upper right', fontsize=8.5, frameon=True,
+                facecolor='white', edgecolor='#2c3e50', framealpha=0.95)
+    ax_as.set_title("Stokes vs. Anti-Stokes Verification (Dual-Y Scale)", fontsize=12, fontweight='bold', pad=10)
+    plt.tight_layout()
+    return fig
+
+
+def create_mirror_butterfly_plot(x_s, y_s, x_as, y_as, peaks_df, name_s, name_as, x_label,
+                                 apply_boltzmann=True, temp_k=300.0, laser_nm=532.0,
+                                 show_labels=True, fig_width=10.5, fig_height=5.8,
+                                 line_width=1.4, show_grid=True):
+    """Зеркальный график (Butterfly): Stokes вверх (+I), Anti-Stokes вниз (-I)."""
+    y_as_proc = boltzmann_compensate_antistokes(x_as, y_as, temp_k=temp_k, laser_nm=laser_nm) if apply_boltzmann else y_as.copy()
+
+    # Нормировка обоих крыльев на [0, 1] для наглядного зеркального сравнения
+    ys_n = (y_s - np.min(y_s)) / (np.max(y_s) - np.min(y_s) + 1e-12)
+    yas_n = (y_as_proc - np.min(y_as_proc)) / (np.max(y_as_proc) - np.min(y_as_proc) + 1e-12)
+
+    fig, ax = plt.subplots(figsize=(fig_width, fig_height), facecolor='white')
+    ax.axhline(0, color='#2c3e50', lw=1.1, zorder=3)
+
+    ax.plot(x_s, ys_n, color='#c0392b', lw=line_width, label=f"Stokes (+): {name_s}", zorder=4)
+    ax.fill_between(x_s, 0, ys_n, color='#c0392b', alpha=0.16, zorder=2)
+
+    as_lbl = f"Anti-Stokes (−, Boltzmann {temp_k:.0f} K): {name_as}" if apply_boltzmann else f"Anti-Stokes (−, raw): {name_as}"
+    ax.plot(x_as, -yas_n, color='#1f4e79', lw=line_width, label=as_lbl, zorder=4)
+    ax.fill_between(x_as, 0, -yas_n, color='#1f4e79', alpha=0.16, zorder=2)
+
+    if peaks_df is not None and not peaks_df.empty:
+        for _, row in peaks_df.iterrows():
+            pos = row['Stokes Pos (cm⁻¹)']
+            cls = row['Classification']
+            if cls == "Confirmed Raman":
+                ax.axvline(pos, color='#1e8449', linestyle='--', lw=0.9, alpha=0.7, zorder=1)
+                if show_labels:
+                    ax.text(pos, 1.05, f"{pos:.0f}", fontsize=7.8, fontweight='bold',
+                            color='#1e8449', ha='center', va='bottom', rotation=45)
+            elif cls == "PL / Non-Raman":
+                span_w = max((float(x_s[-1]) - float(x_s[0])) * 0.015, 8.0)
+                ax.axvspan(pos - span_w, pos + span_w, color='#f39c12', alpha=0.18, zorder=1)
+                if show_labels:
+                    ax.text(pos, 1.05, f"PL {pos:.0f}", fontsize=7.5, fontweight='bold',
+                            color='#b9770e', ha='center', va='bottom', rotation=45)
+
+    ax.set_ylim(-1.18, 1.24)
+    ax.set_xlim(min(float(x_s[0]), float(x_as[0])), max(float(x_s[-1]), float(x_as[-1])))
+    ax.set_xlabel(x_label, fontsize=11, fontweight='bold')
+    ax.set_ylabel("Normalized Intensity (+Stokes / −Anti-Stokes)", fontsize=10, fontweight='bold')
+    ax.set_title("Mirror (Butterfly) Stokes / Anti-Stokes Comparison", fontsize=12, fontweight='bold', pad=10)
+    ax.legend(loc='lower right', fontsize=8.5, frameon=True, edgecolor='#2c3e50')
+    ax.tick_params(direction='in', length=5, width=1.0)
+    ax.grid(show_grid, alpha=0.25, linestyle='--')
+    plt.tight_layout()
+    return fig
+
+
+def create_multilaser_dual_domain_plot(laser_series, right_axis_mode='Photon Energy (eV)',
+                                       offset_step=0.8, fig_width=13, fig_height=5.5,
+                                       line_width=1.4, show_grid=True):
+    """
+    Двухпанельный график для нескольких лазеров:
+    Слева — Raman shift (cm⁻¹), справа — Photon Energy (eV) или Wavelength (nm).
+    """
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(fig_width, fig_height), facecolor='white')
+
+    for idx, item in enumerate(laser_series):
+        x_cm = item['x']
+        y_raw = item['y']
+        lam_exc = float(item['laser_nm'])
+        col = item['color']
+        lbl = f"{item['name']} ({lam_exc:g} nm)"
+
+        y_n = (y_raw - np.min(y_raw)) / (np.max(y_raw) - np.min(y_raw) + 1e-12)
+        y_off = y_n + idx * float(offset_step)
+
+        # Левая панель: Raman shift (cm⁻¹)
+        ax1.plot(x_cm, y_off, color=col, lw=line_width, label=lbl)
+
+        # Пересчет в абсолютную длину волны (нм) и энергию (эВ)
+        nu_abs = (1e7 / lam_exc) - x_cm
+        valid = nu_abs > 100.0
+        lam_abs = 1e7 / nu_abs[valid]
+        x_right = (1239.84193 / lam_abs) if right_axis_mode.startswith('Photon') else lam_abs
+
+        ax2.plot(x_right, y_off[valid], color=col, lw=line_width, label=lbl)
+
+    ax1.set_xlabel("Raman Shift (cm⁻¹)", fontsize=11, fontweight='bold')
+    ax1.set_ylabel("Normalized Intensity + Offset", fontsize=10.5, fontweight='bold')
+    ax1.set_title("(a) Raman Domain — Raman peaks stay fixed", fontsize=11, fontweight='bold')
+    ax1.legend(loc='upper right', fontsize=8.5, frameon=True, edgecolor='#2c3e50')
+    ax1.tick_params(direction='in', length=5, width=1.0)
+    ax1.grid(show_grid, alpha=0.25, linestyle='--')
+
+    ax2.set_xlabel(right_axis_mode, fontsize=11, fontweight='bold')
+    ax2.set_ylabel("Normalized Intensity + Offset", fontsize=10.5, fontweight='bold')
+    ax2.set_title("(b) Absolute Domain — PL bands stay fixed", fontsize=11, fontweight='bold')
+    ax2.legend(loc='upper right', fontsize=8.5, frameon=True, edgecolor='#2c3e50')
+    ax2.tick_params(direction='in', length=5, width=1.0)
+    ax2.grid(show_grid, alpha=0.25, linestyle='--')
+
+    plt.tight_layout()
+    return fig
+
+
+@st.fragment
+def render_raman_vs_pl_tab(cached, filtered_spectra, ordered_spectra):
+    st.markdown('<div class="scientific-card">', unsafe_allow_html=True)
+    st.subheader("🔬 Raman vs. Photoluminescence (Anti-Stokes & Multi-Laser)")
+    st.markdown("*Separate true vibrational Raman modes from photoluminescence (PL) using Anti-Stokes symmetry or multi-laser excitation*")
+
+    if not ordered_spectra or not filtered_spectra:
+        st.warning("⚠️ No spectra loaded. Please upload spectra in the sidebar.")
+        st.markdown('</div>', unsafe_allow_html=True)
+        return
+
+    mode = st.radio(
+        "Verification Mode",
+        [
+            "1. Dual-Y Overlay (Log Anti-Stokes + Linear Stokes)",
+            "2. Mirror / Butterfly (Boltzmann-Compensated)",
+            "3. Multi-Laser Verification (cm⁻¹ vs. eV / nm)"
+        ],
+        horizontal=True,
+        key="rvpl_mode"
+    )
+
+    def _dl_buttons(fig, prefix):
+        c1, c2 = st.columns(2)
+        with c1:
+            buf_png = BytesIO()
+            fig.savefig(buf_png, format='png', dpi=600, bbox_inches='tight')
+            st.download_button(
+                "📥 Download PNG (600 dpi)", data=buf_png.getvalue(),
+                file_name=f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png",
+                mime="image/png", use_container_width=True, key=f"rvpl_png_{prefix}"
+            )
+        with c2:
+            buf_svg = BytesIO()
+            fig.savefig(buf_svg, format='svg', bbox_inches='tight')
+            st.download_button(
+                "📥 Download Vector (SVG)", data=buf_svg.getvalue(),
+                file_name=f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.svg",
+                mime="image/svg+xml", use_container_width=True, key=f"rvpl_svg_{prefix}"
+            )
+
+    # --- РЕЖИМЫ 1 И 2: STOKES + ANTI-STOKES ---
+    if mode.startswith("1.") or mode.startswith("2."):
+        single_file = st.checkbox(
+            "Single combined file (contains both −Δν Anti-Stokes and +Δν Stokes)",
+            value=(len(ordered_spectra) == 1),
+            key="rvpl_single_file"
+        )
+
+        c1, c2 = st.columns(2)
+        with c1:
+            stokes_name = st.selectbox(
+                "Stokes spectrum" if not single_file else "Combined spectrum (−Δν to +Δν)",
+                options=ordered_spectra,
+                index=0,
+                format_func=lambda x: x.replace('.txt', ''),
+                key="rvpl_stokes_sel"
+            )
+        with c2:
+            if not single_file:
+                default_as_idx = min(1, len(ordered_spectra) - 1)
+                antistokes_name = st.selectbox(
+                    "Anti-Stokes spectrum",
+                    options=ordered_spectra,
+                    index=default_as_idx,
+                    format_func=lambda x: x.replace('.txt', ''),
+                    key="rvpl_antistokes_sel"
+                )
+            else:
+                antistokes_name = stokes_name
+
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            notch_cutoff = st.number_input("Rayleigh notch cutoff (cm⁻¹)", 0.0, 300.0, 50.0, 5.0, key="rvpl_notch")
+        with c2:
+            zero_shift = st.number_input("Zero calibration shift (cm⁻¹)", -50.0, 50.0, 0.0, 0.5, key="rvpl_zero_shift")
+        with c3:
+            laser_nm = st.number_input("Laser wavelength (nm)", 200.0, 1200.0, 532.0, 1.0, key="rvpl_laser_nm")
+        with c4:
+            tol_cm = st.number_input("Peak match tolerance (±cm⁻¹)", 1.0, 30.0, 8.0, 1.0, key="rvpl_tol")
+
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            x_max_lim = st.number_input("Max |Raman shift| (0 = auto)", 0.0, 5000.0, 1300.0, 50.0, key="rvpl_xmax")
+        with c2:
+            prom_s_pct = st.slider("Stokes peak sensitivity (%)", 1.0, 30.0, 5.0, 1.0, key="rvpl_prom_s")
+        with c3:
+            prom_as_pct = st.slider("Anti-Stokes sensitivity (%)", 1.0, 30.0, 5.0, 1.0, key="rvpl_prom_as")
+        with c4:
+            show_labels = st.checkbox("Show peak labels", value=True, key="rvpl_show_lbl")
+
+        sp_s = filtered_spectra[stokes_name]['data']
+        sp_as = filtered_spectra[antistokes_name]['data']
+
+        x_s, y_s, x_as, y_as = _prepare_stokes_antistokes(
+            sp_s['x'].values, sp_s['y'].values,
+            sp_as['x'].values, sp_as['y'].values,
+            zero_shift=zero_shift,
+            notch_cutoff=notch_cutoff,
+            x_max_limit=(x_max_lim if x_max_lim > 0 else None),
+            single_file_mode=single_file
+        )
+
+        if len(x_s) < 5 or len(x_as) < 5:
+            st.error("❌ Not enough data points in Stokes or Anti-Stokes region. Check notch cutoff, zero shift, or file selection.")
+            st.markdown('</div>', unsafe_allow_html=True)
+            return
+
+        res = analyze_stokes_antistokes(
+            x_s, y_s, x_as, y_as,
+            prom_s_pct=prom_s_pct, prom_as_pct=prom_as_pct,
+            tol_cm=tol_cm, laser_nm=laser_nm
+        )
+        peaks_df = res['peaks_df']
+
+        n_raman = int((peaks_df['Classification'] == 'Confirmed Raman').sum()) if not peaks_df.empty else 0
+        n_pl = int((peaks_df['Classification'] == 'PL / Non-Raman').sum()) if not peaks_df.empty else 0
+        t_est_str = f"{res['temp_est']:.0f} K" if np.isfinite(res['temp_est']) else "N/A"
+
+        m1, m2, m3 = st.columns(3)
+        with m1:
+            st.metric("Confirmed Raman Peaks", n_raman)
+        with m2:
+            st.metric("PL / Non-Raman Bands", n_pl)
+        with m3:
+            st.metric("Estimated Local Temp", t_est_str)
+
+        if mode.startswith("1."):
+            show_trend = st.checkbox("Show Boltzmann exponential trend on Anti-Stokes", value=True, key="rvpl_show_trend")
+            fig = create_dual_y_antistokes_plot(
+                x_s, y_s, x_as, res['y_as_pos'], res['boltz_trend_y'], peaks_df,
+                stokes_name.replace('.txt', ''), antistokes_name.replace('.txt', ''),
+                cached['x_label'], show_trend=show_trend, show_labels=show_labels,
+                fig_width=max(cached['fig_width'], 10), fig_height=max(cached['fig_height'] * 1.4, 5.5),
+                line_width=cached['line_width'], show_grid=cached['show_grid']
+            )
+            st.pyplot(fig)
+            _dl_buttons(fig, "stokes_antistokes_dual_y")
+            plt.close(fig)
+        else:
+            cb1, cb2 = st.columns(2)
+            with cb1:
+                apply_boltz = st.checkbox("Apply Boltzmann compensation to Anti-Stokes", value=True, key="rvpl_apply_boltz")
+            with cb2:
+                default_t = float(np.clip(res['temp_est'], 100.0, 1000.0)) if np.isfinite(res['temp_est']) else 300.0
+                temp_k = st.number_input("Temperature T (K) for compensation", 50.0, 2000.0, default_t, 10.0, key="rvpl_temp_k")
+            fig = create_mirror_butterfly_plot(
+                x_s, y_s, x_as, y_as, peaks_df,
+                stokes_name.replace('.txt', ''), antistokes_name.replace('.txt', ''),
+                cached['x_label'], apply_boltzmann=apply_boltz, temp_k=temp_k, laser_nm=laser_nm,
+                show_labels=show_labels, fig_width=max(cached['fig_width'], 10),
+                fig_height=max(cached['fig_height'] * 1.4, 5.5),
+                line_width=cached['line_width'], show_grid=cached['show_grid']
+            )
+            st.pyplot(fig)
+            _dl_buttons(fig, "stokes_antistokes_mirror")
+            plt.close(fig)
+
+        if not peaks_df.empty:
+            st.markdown("#### 📋 Peak Classification Table (Raman vs. PL)")
+            st.dataframe(peaks_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                "📥 Download Classification Table (CSV)",
+                data=peaks_df.to_csv(index=False),
+                file_name=f"raman_vs_pl_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+                mime="text/csv", key="rvpl_csv_dl"
+            )
+
+    # --- РЕЖИМ 3: MULTI-LASER VERIFICATION ---
+    else:
+        if len(ordered_spectra) < 2:
+            st.warning("⚠️ Please load at least 2 spectra acquired with different laser wavelengths.")
+            st.markdown('</div>', unsafe_allow_html=True)
+            return
+
+        c1, c2 = st.columns(2)
+        with c1:
+            right_axis_mode = st.radio(
+                "Right panel X-axis",
+                ["Photon Energy (eV)", "Absolute Wavelength (nm)"],
+                horizontal=True, key="rvpl_ml_axis"
+            )
+        with c2:
+            offset_step = st.slider("Vertical offset step", 0.0, 2.0, 0.8, 0.1, key="rvpl_ml_offset")
+
+        st.markdown("#### 🔦 Assign Laser Wavelength (nm) to Each Spectrum")
+        laser_series = []
+        default_lasers = [532.0, 632.8, 785.0, 488.0, 457.0]
+        cols_l = st.columns(min(4, len(ordered_spectra)))
+        for idx, s_name in enumerate(ordered_spectra):
+            with cols_l[idx % len(cols_l)]:
+                # Пробуем угадать длину волны из имени файла (например, 532, 633, 785)
+                guess = default_lasers[idx % len(default_lasers)]
+                for wl_cand in (457, 488, 514, 532, 633, 785, 830, 1064):
+                    if str(wl_cand) in s_name:
+                        guess = float(wl_cand)
+                        break
+                lam_val = st.number_input(
+                    f"{s_name.replace('.txt', '')} (nm)",
+                    min_value=200.0, max_value=1500.0, value=guess, step=1.0,
+                    key=f"rvpl_wl_{s_name}"
+                )
+            sp = filtered_spectra[s_name]
+            laser_series.append({
+                'name': s_name.replace('.txt', ''),
+                'x': sp['data']['x'].values,
+                'y': sp['data']['y'].values,
+                'laser_nm': lam_val,
+                'color': sp['color'],
+            })
+
+        fig_ml = create_multilaser_dual_domain_plot(
+            laser_series, right_axis_mode=right_axis_mode,
+            offset_step=offset_step, line_width=cached['line_width'],
+            show_grid=cached['show_grid']
+        )
+        st.pyplot(fig_ml)
+        _dl_buttons(fig_ml, "multilaser_raman_vs_pl")
+        plt.close(fig_ml)
+
+    st.markdown('</div>', unsafe_allow_html=True)
+
 
 # ============================ MAIN ============================
 
@@ -6562,7 +7128,8 @@ def main():
             "3D Graphs",
             "Heatmaps",
             "Publication Maps & 2D-COS",
-            "ML, PCA & MCR-ALS"
+            "ML, PCA & MCR-ALS",
+            "Raman vs. PL (Anti-Stokes)"
         ]
 
         current_tab = st.session_state.active_tab
@@ -6606,6 +7173,9 @@ def main():
             render_advanced_maps_tab(cached, filtered_spectra, ordered_spectra)
         elif selected_tab == "ML, PCA & MCR-ALS":
             render_ml_insights_tab(cached, filtered_spectra, ordered_spectra)
+        elif selected_tab == "Raman vs. PL (Anti-Stokes)":
+            render_raman_vs_pl_tab(cached, filtered_spectra, ordered_spectra)
+
 
 
 
